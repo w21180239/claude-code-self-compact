@@ -66,7 +66,7 @@ The plugin refuses the call when `tokens < floor`. Every tier is derived from P,
 - work = `C(workCalls)`, `workCalls` 8
 - urgent = `min(urgentK x 1k, 0.8 x limit)`, `urgentK` 350; limit is the engine's auto-compact point (`autoCompactWindow`, else the window). Every percent shown is of the model window, as in the status line
 
-Floor, node and work are each capped at urgent, so on a small window the tiers collapse toward the urgent size and the tool still opens. After capping, every tier is raised to at least `P + 25k` (`MIN_GAIN_K`), so a compaction always frees 25k or more and the context cannot re-trip a tier right after it. Below the floor the call is denied; from floor to node only a major phase handoff passes; from node any clean node passes; from urgent the nudge says to compact at the next safe step.
+Floor, node and work are each capped at urgent, so on a small window the tiers collapse toward the urgent size and the tool still opens. After capping, every tier is raised to at least `P + 25k` (`MIN_GAIN_K`), so a compaction always frees 25k or more and the context cannot re-trip a tier right after it. Below the floor the call is denied, unless it carries `user_requested: true` (the user asked for the compaction): then `1ui.ask` shows the user a two-option dialog, and only "Compact now" passes (logged `gate:confirmed`; a "Keep working" answer or a dismissed dialog is `denied:declined`); from floor to node only a major phase handoff passes; from node any clean node passes; from urgent the nudge says to compact at the next safe step.
 
 `tokens` comes from the engine's reading of the session's context (`$.session.usage()`), which is the usage on the newest assistant message. The Anthropic API sends the input counts in the stream's opening `message_start` event. Some Anthropic-compatible gateways send zeros there and the real counts only in the closing `message_delta`; OpenCode Go serving DeepSeek does this. The engine writes the corrected usage back when `message_delta` arrives, so the transcript and later turns are right, but a tool call made while the response is still streaming reads the zero snapshot and the engine reports no tokens. The gate then falls back to the total of the last main-loop request's usage, which the plugin reads on every `turn.step` anyway. That total trails the live context by one request (its output and tool results), so the fallback errs toward denying. A step reporting all-zero usage leaves the fallback unchanged. Any main-session compaction (the plugin's, auto-compact or `/compact`) replaces it with the compaction's reported size, or clears it when there is none, and session boundaries clear it, so a stale pre-compaction size never passes the gate.
 
@@ -92,7 +92,7 @@ A compaction takes 30-55 seconds on the measured setup. The model is an estimate
 
 | Context | Behavior |
 | --- | --- |
-| below the floor `C(floorCalls)` | denied by the plugin |
+| below the floor `C(floorCalls)` | denied by the plugin; a user-requested call asks the user to confirm |
 | floor to node `C(nodeCalls)` | big phase handoffs only, with a clearly long next phase |
 | node and up | any clean node |
 | node and up, then every `nudgeStepPct` | nudges |
@@ -208,7 +208,7 @@ Every successful compaction ends with the continuation prompt, whether it was re
 
 Past about 2 MB, `log.jsonl` is moved to `log.1.jsonl` and a new file starts. A log that cannot be read is left untouched rather than overwritten.
 
-`log.jsonl` has one JSON line per request: `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe`, `self-check`, `self-check:compacted`, `self-check:declined`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason` (on `self-check:declined`, the model's skip reason, at most 200 characters), optional `pSample` and `p`, `langSource` (`queued`, `done`), `expected` and `got` (`lang-drift`), `beforePct`, `afterPct` and `durationMs`.
+`log.jsonl` has one JSON line per request: `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe`, `self-check`, `self-check:compacted`, `self-check:declined`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason` (on `self-check:declined`, the model's skip reason, at most 200 characters), optional `pSample` and `p`, `langSource` (`queued`, `done`), `expected` and `got` (`lang-drift`), `beforePct`, `afterPct` and `durationMs`.
 
 ## Language
 

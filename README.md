@@ -30,7 +30,7 @@ The node and anti-node lists below were drawn from 214 manual compactions in the
 <p align="center"><img src="./repo-assets/flow.svg" alt="Flow: Claude calls compact_now and the request is queued; the turn ends; native compaction runs with the handoff as instructions; a continuation prompt resumes work" width="100%"></p>
 
 1. Claude judges it is at a node and calls `mcp__self-compact__compact_now(handoff)`.
-2. The gate checks context size. Too small: the call is denied with the current percentage and the floor. Otherwise the plugin writes `handoff-<n>.md`, queues the request and returns "scheduled". Claude ends the turn with one line.
+2. The gate checks context size. Too small: the call is denied with the current percentage and the floor, unless the user asked for the compaction (`user_requested: true`): then the plugin asks the user in a choice dialog, and only "Compact now" lets it through. Otherwise the plugin writes `handoff-<n>.md`, queues the request and returns "scheduled". Claude ends the turn with one line.
 3. After the main turn completes (not aborted), a 1.5 s debounce, then a re-check of usage and `$.session.compact({ instructions })` with Claude's handoff as the instructions. A skip or error retries every 2 s up to 5 times, then once more at the next turn end, then gives up with a toast and a note to Claude.
 4. On success the plugin shows a toast (`A% -> B%`), logs the run and submits a continuation prompt: node, before and after, handoff path, `next`, standing orders and pending items verbatim.
 
@@ -69,7 +69,7 @@ The plugin derives every threshold from P, the learned post-compact size (see th
 
 | Context | Behavior |
 | --- | --- |
-| below the floor (`C(20)`) | denied by the plugin |
+| below the floor (`C(20)`) | denied by the plugin; a user-requested call asks the user to confirm |
 | floor to node (`C(10)`) | big phase handoffs only (spec to plan, plan to implementation, MR up to review) |
 | node (`C(10)`) and up | any clean node |
 | node, then every 5% | nudge |
@@ -173,7 +173,7 @@ Everything lives under `~/.claude/self-compact/`, never inside a repository:
 - `<session-id>/handoff-<n>.md`: the rendered handoff plus your original request and last 5 real messages.
 - `<session-id>/intent.md`: your first message in the session, capped at 1,500 characters.
 - `profile.json`: the learned post-compact size P and, per skill, `skills: { <name>: { compactions, refMisses } }`; P is kept per project (keyed by the absolute cwd path) and globally, each with a sample count.
-- `log.jsonl` (rotated to `log.1.jsonl` at about 2 MB; an unreadable log is left untouched, never overwritten): one JSON line per request with `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason`, `langSource` (where the chat language came from: `tool`, `inherited`, `detected` or `none`; on `queued` and `done`), `expected` and `got` (on `lang-drift`: the chat language class and the first assistant reply's), `beforePct`, `afterPct`, `durationMs`, `pSample` (measured post-compact size) and `p` (the P in use). `done` and `preempted` rows may carry `skills` (`{ hot, done, inlinedK, listed }`: the hot and done skill names, thousand tokens inlined, number of refs listed by path); `skill-ref-miss` and `skill-ref-reread` carry `skill` and `path`.
+- `log.jsonl` (rotated to `log.1.jsonl` at about 2 MB; an unreadable log is left untouched, never overwritten): one JSON line per request with `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason`, `langSource` (where the chat language came from: `tool`, `inherited`, `detected` or `none`; on `queued` and `done`), `expected` and `got` (on `lang-drift`: the chat language class and the first assistant reply's), `beforePct`, `afterPct`, `durationMs`, `pSample` (measured post-compact size) and `p` (the P in use). `done` and `preempted` rows may carry `skills` (`{ hot, done, inlinedK, listed }`: the hot and done skill names, thousand tokens inlined, number of refs listed by path); `skill-ref-miss` and `skill-ref-reread` carry `skill` and `path`.
 
 Nothing leaves your machine. The plugin makes no network calls and has no dependencies. The compaction itself is Claude Code's own `$.session.compact`, so the summary is produced by the same model and account as the rest of your session. Handoff files contain your own words from the conversation; delete the folder whenever you like.
 

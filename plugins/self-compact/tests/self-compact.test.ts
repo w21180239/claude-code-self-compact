@@ -363,7 +363,15 @@ function engine(
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
-  on('tool.call', () => ({ result: 'ok' }))
+  // $.ui.ask arrives as an AskUserQuestion call: `answer` is the label chosen, null a dismissed dialog, undefined a plain result.
+  const ask = { answer: undefined as string | null | undefined, calls: [] as unknown[] }
+  on('tool.call', (_, e) => {
+    if (e.tool !== 'AskUserQuestion' || ask.answer === undefined) return { result: 'ok' }
+    ask.calls.push(e)
+    if (ask.answer === null) throw new Error('dismissed')
+    const qs = (e as unknown as { questions: { question: string }[] }).questions
+    return { result: { questions: qs, answers: { [qs[0].question]: ask.answer } } }
+  })
   // Scripted outcomes of session.compact, one per call; the last one repeats.
   const compactPlan: ('ok' | 'busy' | 'throw' | 'abort')[] = ['ok']
   const compactCalls: string[] = []
@@ -409,7 +417,7 @@ function engine(
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number })
-  return { describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail }
+  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -457,6 +465,48 @@ testZh('tool: below floor denied with pct', async ($, on) => {
   expect(w.handoffs()).toEqual([])
   expect(w.statuses).toEqual([])
   expect(w.log().at(-1)?.result).toBe('denied:gate')
+})
+
+testZh('tool: below floor, user-requested and confirmed, queues', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '现在压缩'
+  const asked = w.ask.calls
+  await start($)
+  const r = await call($, { ...HANDOFF, user_requested: true })
+  expect(r.deny).toBeUndefined()
+  expect(asked.length).toBe(1)
+  expect(JSON.stringify(asked[0])).toContain('12%')
+  expect(w.handoffs().length).toBe(1)
+  expect(w.log().map(l => l.result)).toContain('gate:confirmed')
+})
+
+testZh('tool: below floor, user-requested but declined, denies', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '继续工作'
+  await start($)
+  const r = await call($, { ...HANDOFF, user_requested: true })
+  expect(r.deny).toContain('用户选择不')
+  expect(w.handoffs()).toEqual([])
+  expect(w.log().at(-1)?.result).toBe('denied:declined')
+})
+
+testZh('tool: below floor, dismissed dialog denies', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = null
+  await start($)
+  const r = await call($, { ...HANDOFF, user_requested: true })
+  expect(r.deny).toContain('用户选择不')
+  expect(w.handoffs()).toEqual([])
+})
+
+testZh('tool: below floor without user_requested never asks', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '现在压缩'
+  const asked = w.ask.calls
+  await start($)
+  const r = await call($, HANDOFF)
+  expect(r.deny).toContain('15%')
+  expect(asked.length).toBe(0)
 })
 
 testZh('tool: missing usage denies without throwing', async ($, on) => {
