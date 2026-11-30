@@ -56,6 +56,11 @@ type Strings = {
   denyDisabled: string
   denyInvalid: (missing: string) => string
   denyAskedUser: string
+  confirmBelow: (pct: number, needPct: number) => string
+  confirmYes: string
+  confirmNo: string
+  denyDeclined: string
+  user_requested: string
   denyNoHome: string
   denyWriteFailed: (err: string) => string
   statusQueued: (node: string) => string
@@ -154,6 +159,11 @@ export const STRINGS: Record<Lang, Strings> = {
     denyDisabled: 'compact_now is disabled (enabled=false or DISABLE_COMPACT=1).',
     denyInvalid: missing => `The handoff has missing or invalid fields: ${missing}. Complete it and call again.`,
     denyAskedUser: 'The previous step asked the user a question; wait for the answer before considering compaction.',
+    confirmBelow: (pct, needPct) => `Context is ${pct}%, below the break-even line ${needPct}%: compacting now costs more than it saves. Compact anyway?`,
+    confirmYes: 'Compact now',
+    confirmNo: 'Keep working',
+    denyDeclined: 'The user chose not to compact below the threshold; keep working.',
+    user_requested: 'true only when the user\'s latest message explicitly asked to compact. Below the floor the plugin then asks the user to confirm in a dialog instead of denying. Never set it on your own initiative.',
     denyNoHome: 'Cannot find the home directory, so the handoff cannot be written.',
     denyWriteFailed: err => `Writing the handoff failed: ${err}`,
     statusQueued: node => `compact queued · ${node}`,
@@ -294,6 +304,11 @@ After "Queued", end the turn now: one line, call no more tools.
     denyDisabled: 'compact_now 已禁用（enabled=false 或 DISABLE_COMPACT=1）。',
     denyInvalid: missing => `handoff 缺少或无效的字段：${missing}。补全后重新调用。`,
     denyAskedUser: '上一步是向用户提问，等用户回答之后再考虑压缩。',
+    confirmBelow: (pct, needPct) => `当前上下文 ${pct}%，低于回本线 ${needPct}%：现在压缩的成本高于收益。仍要压缩吗？`,
+    confirmYes: '现在压缩',
+    confirmNo: '继续工作',
+    denyDeclined: '用户选择不在门槛以下压缩，继续工作。',
+    user_requested: '仅当用户最新一条消息明确要求压缩时填 true。低于门槛时插件会弹选择题让用户确认，而不是直接拒绝。不要自己主动填。',
     denyNoHome: '找不到用户主目录，无法写入交接单。',
     denyWriteFailed: err => `交接单写入失败：${err}`,
     statusQueued: node => `compact 已排队 · ${node}`,
@@ -1290,6 +1305,7 @@ function inputSchema(t: Strings) {
       lessons: { ...strs, description: t.lessons },
       keep_skills: { ...strs, description: t.keep_skills },
       drop_skills: { ...strs, description: t.drop_skills },
+      user_requested: { type: 'boolean', description: t.user_requested },
       language: {
         type: 'object',
         description: t.language,
@@ -1476,6 +1492,20 @@ async function sessionIntent($: Dollar, path: string, msgs: readonly { role: str
   }
 }
 
+/** Below the floor on a user-requested call: the user decides in a choice dialog. Dismissed or unanswerable counts as no. */
+async function confirmBelowFloor($: Dollar, usage: Usage, pct: number): Promise<boolean> {
+  const window = usage.window ?? REF_WINDOW
+  const floor = currentThresholds(window, usage.limit).floor
+  const needPct = Math.round((floor / window) * 1000) / 10
+  const t = S()
+  try {
+    const answer = await $.ui.ask(t.confirmBelow(pct, needPct), { options: [t.confirmYes, t.confirmNo], header: 'compact' })
+    return answer === t.confirmYes
+  } catch {
+    return false
+  }
+}
+
 async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: boolean) {
   const deny = async (reason: string, tag: string, node?: string, pct?: number) => {
     await logLine($, { node, pct, result: `denied:${tag}`, reason })
@@ -1494,7 +1524,11 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   }
   const usage = await usageOf($)
   const g = gate(usage, currentThresholds(usage.window ?? REF_WINDOW, usage.limit), state.cfg.language)
-  if (!g.ok) return deny(g.reason, 'gate', node, g.pct)
+  if (!g.ok) {
+    if (g.pct === undefined || input.user_requested !== true) return deny(g.reason, 'gate', node, g.pct)
+    if (!(await confirmBelowFloor($, usage, g.pct))) return deny(S().denyDeclined, 'declined', node, g.pct)
+    await logLine($, { node, pct: g.pct, result: 'gate:confirmed' })
+  }
 
   const root = await dataRoot($)
   if (root === undefined) return deny(S().denyNoHome, 'no-home', node, g.pct)

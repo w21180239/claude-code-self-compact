@@ -30,7 +30,7 @@ self-compact 给 Claude 一个 `compact_now` 工具。Claude 做完一个工作�
 <p align="center"><img src="./repo-assets/flow.svg" alt="流程：Claude 调用 compact_now 请求入队；本轮结束；原生压缩以交接单为指令执行；续接消息让工作继续" width="100%"></p>
 
 1. Claude 判断到了节点，调用 `mcp__self-compact__compact_now(handoff)`。
-2. 门槛检查上下文大小。太小则拒绝，并告知当前占比和门槛；否则插件写入 `handoff-<n>.md`、排队，返回"已排队"。Claude 用一句话结束本轮。
+2. 门槛检查上下文大小。太小则拒绝，并告知当前占比和门槛；用户自己要求的压缩（`user_requested: true`）例外：插件弹选择题让用户确认，选「现在压缩」才放行；否则插件写入 `handoff-<n>.md`、排队，返回"已排队"。Claude 用一句话结束本轮。
 3. 主轮结束（未被中断）后，防抖 1.5 秒，再读一次用量，调用 `$.session.compact({ instructions })`，指令就是 Claude 写的交接单。跳过或出错则每 2 秒重试，最多 5 次，之后在下一个主轮结束时再试一次，仍失败就放弃，弹 toast 并告知 Claude。
 4. 成功后插件弹 toast（`A% -> B%`）、记日志，并提交续接消息：节点、压缩前后占比、交接单路径、`next`、常驻规则和待处理项原文。
 
@@ -69,7 +69,7 @@ claude plugin install self-compact@claude-code-self-compact
 
 | 上下文大小 | 行为 |
 | --- | --- |
-| 低于下限（`C(20)`） | 插件拒绝 |
+| 低于下限（`C(20)`） | 插件拒绝；用户要求的压缩弹窗确认 |
 | 下限到节点档（`C(10)`） | 只在大阶段交接时压（spec 到 plan、plan 到实现、MR 建好到 review） |
 | 节点档（`C(10)`）及以上 | 任何干净节点都可以压 |
 | 节点档起，之后每涨 5% | 提醒 |

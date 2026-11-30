@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.0 - 2026-11-30
+
+- Added: a user-requested compaction can pass below the floor. `compact_now` takes an optional `user_requested` boolean, set only when the user's latest message asked to compact. Below the floor such a call opens a choice dialog (`$.ui.ask`: "Compact now" / "Keep working") instead of a denial; "Compact now" queues it as usual (log row `gate:confirmed`), anything else, a dismissed dialog included, denies it (`denied:declined`). Calls without the flag are gated as before.
+
 ## 0.9.2 - 2026-11-29
 
 - Fixed: `/exit` could still leave uncompacted. With an earlier "do not compact now", the model also declined the 0.9.1 check, reading its "overrides" line as the plugin speaking for the user. The check no longer argues: it says a skip still compacts. On a skip, a denied call or a failed submit, the plugin calls `$.session.compact` itself with generic resume instructions, then exits. Log rows `exit:direct`, `exit:failed`.
