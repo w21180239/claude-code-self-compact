@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0 - 2026-12-04
+
+- Added: an idle-compaction gate. The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier the context after compaction is still about P, so it costs more than it saves. A main-session `auto` compaction below the cold tier is now skipped (`{ skip }`), and the `external` log row carries `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier, so it is never skipped; `manual`, `precompute`, `plugin` and subagent compactions pass, and a context size that cannot be read does not skip.
+- Added: option `idleColdGate` (default true) turns the gate off.
+- Docs: set `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` near the cold tier (for example 135000 with P = 103k and F = 105k) so the engine does not try below it; the plugin gate keeps tracking the learned P.
+
 ## 0.11.1 - 2026-12-04
 
 - Added: a cold tier, `C(floorCalls + 20)`. When the next request is certain to be cache-cold (the 1-hour TTL has passed), not compacting rewrites the whole context once at 2x cache write, the price of 20 cache reads, so the break-even moves from `C(20)` to `C(40)`: with P = 103k and F = 105k, 164k becomes 133k.
