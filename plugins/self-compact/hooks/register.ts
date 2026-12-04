@@ -1096,14 +1096,15 @@ export type NodeKind =
   | 'agent-done'
 export type NodeSignal = { kind: NodeKind; strength: 'strong' | 'weak' }
 
-const STRONG_BASH: readonly [RegExp, NodeKind][] = [
-  [/\bgit\s+push\b/, 'push'],
-  [/\b(gh\s+pr|glab\s+mr)\s+(create|merge|review|comment|close)\b/, 'pr'],
-  [/\bgh\s+issue\s+(comment|close)\b/, 'pr'],
-  [/\bgit\s+tag\b/, 'tag'],
-  [/\bgit\s+merge\b(?!-)/, 'merge'],
+// push, pr and sent are weak: the self-check declined 45/60, 42/58 and 33/40 of them (a push or reply rarely closes a block). Strong entries come first so a compound command reports its strongest node.
+const BASH_NODES: readonly [RegExp, NodeKind, NodeSignal['strength']][] = [
+  [/\bgit\s+tag\b/, 'tag', 'strong'],
+  [/\bgit\s+merge\b(?!-)/, 'merge', 'strong'],
+  [/\bgit\s+push\b/, 'push', 'weak'],
+  [/\b(gh\s+pr|glab\s+mr)\s+(create|merge|review|comment|close)\b/, 'pr', 'weak'],
+  [/\bgh\s+issue\s+(comment|close)\b/, 'pr', 'weak'],
   // Outbound messages: the "sent a message / replied" node in the design's list.
-  [/\b(gog|agent-slack|slack|outlook)\b[^|;&\n]*\s(send|reply|post)\b/, 'sent'],
+  [/\b(gog|agent-slack|slack|outlook)\b[^|;&\n]*\s(send|reply|post)\b/, 'sent', 'weak'],
 ]
 const SPEC_PLAN_PATH = /(^|\/)(specs?|plans?)\/[^/]+\.md$/
 const HANDOFF_BASENAME = /^(HANDOFF|handoff)/
@@ -1142,7 +1143,7 @@ export function detectNode(tool: string, input: unknown, result?: unknown): Node
   if (tool === 'Bash') {
     const cmd = inp.command
     if (typeof cmd !== 'string') return undefined
-    for (const [re, kind] of STRONG_BASH) if (re.test(cmd)) return strong(kind)
+    for (const [re, kind, strength] of BASH_NODES) if (re.test(cmd)) return strength === 'strong' ? strong(kind) : weak(kind)
     if (COMMIT_CMD.test(cmd)) return weak('commit')
     return TESTS_CMD.test(cmd) ? weak('tests') : undefined
   }

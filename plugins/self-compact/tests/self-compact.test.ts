@@ -1362,22 +1362,23 @@ test('detectNode: strong and weak signals', () => {
     expect(detectNode(tool, input)).toEqual({ kind, strength: 'strong' })
   const weak = (tool: string, input: unknown, kind: string, result?: unknown) =>
     expect(detectNode(tool, input, result)).toEqual({ kind, strength: 'weak' })
-  strong('Bash', { command: 'git push origin main' }, 'push')
-  strong('Bash', { command: 'cd x && git push -u origin feat' }, 'push')
-  strong('Bash', { command: 'gh pr create --fill' }, 'pr')
-  strong('Bash', { command: 'gh pr merge 12' }, 'pr')
-  strong('Bash', { command: 'gh pr review 12 --comment' }, 'pr')
-  strong('Bash', { command: 'gh issue comment 3 --body ok' }, 'pr')
   strong('Bash', { command: 'git tag v1.0.0' }, 'tag')
   strong('Bash', { command: 'git merge feat' }, 'merge')
-  strong('Bash', { command: 'gog gmail send --to a@b --subject x' }, 'sent')
-  strong('Bash', { command: 'agent-slack message send --channel general' }, 'sent')
   strong('Write', { file_path: '/g/docs/specs/2026-11-12-x-design.md' }, 'spec-plan')
   strong('Edit', { file_path: '/g/docs/superpowers/plans/p.md' }, 'spec-plan')
   strong('MultiEdit', { file_path: 'docs/spec/x.md' }, 'spec-plan')
   strong('Write', { file_path: '/g/HANDOFF.md' }, 'handoff')
   strong('Write', { file_path: '/g/notes/handoff-2.md' }, 'handoff')
   strong('TodoWrite', { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'completed' }] }, 'todos-done')
+  // push, pr and sent are weak: the self-check declined 45/60, 42/58 and 33/40 of them.
+  weak('Bash', { command: 'git push origin main' }, 'push')
+  weak('Bash', { command: 'cd x && git push -u origin feat' }, 'push')
+  weak('Bash', { command: 'gh pr create --fill' }, 'pr')
+  weak('Bash', { command: 'gh pr merge 12' }, 'pr')
+  weak('Bash', { command: 'gh pr review 12 --comment' }, 'pr')
+  weak('Bash', { command: 'gh issue comment 3 --body ok' }, 'pr')
+  weak('Bash', { command: 'gog gmail send --to a@b --subject x' }, 'sent')
+  weak('Bash', { command: 'agent-slack message send --channel general' }, 'sent')
   weak('Bash', { command: 'git commit -m "x"' }, 'commit')
   weak('Bash', { command: 'npm test' }, 'tests')
   weak('Bash', { command: 'cd g && go test ./...' }, 'tests')
@@ -1386,8 +1387,10 @@ test('detectNode: strong and weak signals', () => {
   weak('Agent', { run_in_background: true, prompt: 'p' }, 'delegated')
   weak('Task', { run_in_background: true }, 'delegated')
   weak('Agent', { prompt: 'p' }, 'agent-done')
-  // A commit that also pushes is the stronger node.
-  strong('Bash', { command: 'git commit -m x && git push' }, 'push')
+  // A commit that also pushes is the push node.
+  weak('Bash', { command: 'git commit -m x && git push' }, 'push')
+  // A merge in the same command stays strong.
+  strong('Bash', { command: 'git merge feat && git push' }, 'merge')
   // No signal.
   expect(detectNode('Bash', { command: 'ls -la' })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git status' })).toBeUndefined()
@@ -1407,7 +1410,7 @@ test('detectNode: ignores errors and subagents', () => {
   expect(detectNode('Bash', { command: 'git push' }, { isError: true })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git push' }, { error: 'rejected' })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git push' }, { exitCode: 1 })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'strong' })
+  expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'weak' })
 })
 
 testZh('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
@@ -1421,20 +1424,20 @@ testZh('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
   expect(w.submits).toEqual([])
 })
 
-const gitPush = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git push origin feat' } as never) as Promise<Out>
+const gitMerge = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git merge feat' } as never) as Promise<Out>
 const gitTag = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git tag v1' } as never) as Promise<Out>
 const gitCommit = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git commit -m x' } as never) as Promise<Out>
 
-testZh('node nudge: rides the tool result after git push', async ($, on) => {
+testZh('node nudge: rides the tool result after git merge', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
-  expect(t).toContain('[self-compact] 刚才的 git push 像是一个节点（上下文 20%')
+  expect(t).toContain('[self-compact] 刚才的 git merge 像是一个节点（上下文 20%')
   expectZhCriteria(t)
   const row = w.log().find(l => l.result === 'node-nudge')
-  expect(row?.kind).toBe('push')
+  expect(row?.kind).toBe('merge')
   expect(row?.pct).toBe(20)
   // Delivered with the result, so the prompt carries nothing.
   await userPrompt($, '继续')
@@ -1445,7 +1448,7 @@ test('node nudge: english text', async ($, on) => {
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join(' ') ?? ''
   expect(t).toContain('[self-compact]')
   expect(t).toContain('compact_now')
@@ -1457,7 +1460,7 @@ testZh('node nudge: once per turn', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context?.join(' ')).toContain('刚才的')
+  expect((await gitMerge($)).context?.join(' ')).toContain('刚才的')
   expect((await gitTag($)).context).toBeUndefined()
   expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(1)
   // A new turn may nudge again.
@@ -1470,14 +1473,14 @@ testZh('node nudge: silent below the gate', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   // Gate open (floor 150k) but a weak signal needs the node tier, 217k.
   w.usage.tokens = 170_000
   expect((await gitCommit($)).context).toBeUndefined()
   // A strong one does not.
   await turnComplete($, 't1')
   await turnStart($, 't2')
-  expect((await gitPush($)).context?.join(' ')).toContain('17%')
+  expect((await gitMerge($)).context?.join(' ')).toContain('17%')
   await turnComplete($, 't2')
   await turnStart($, 't3')
   w.usage.tokens = 220_000
@@ -1485,12 +1488,27 @@ testZh('node nudge: silent below the gate', async ($, on) => {
   expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(2)
 })
 
+testZh('node nudge: push, pr and sent are weak and need the node tier', async ($, on) => {
+  const w = engine(on, { tokens: 170_000, window: 1_000_000 })
+  await start($)
+  await turnStart($, 't1')
+  for (const command of ['git push origin feat', 'gh pr create --fill', 'agent-slack message send --channel c']) {
+    expect((await $.tool.call({ tool: 'Bash', command } as never) as Out).context).toBeUndefined()
+  }
+  await turnComplete($, 't1')
+  await w.clock.advance(5_000)
+  expect(w.submits).toEqual([])
+  await turnStart($, 't2')
+  w.usage.tokens = 220_000
+  expect(((await $.tool.call({ tool: 'Bash', command: 'git push origin feat' } as never)) as Out).context?.join(' ')).toContain('git push')
+})
+
 testZh('node nudge: silent while a request is queued', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
   await call($, HANDOFF)
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   expect(w.log().some(l => l.result === 'node-nudge')).toBe(false)
 })
 
@@ -1498,24 +1516,24 @@ testZh('self-check: submitted after a node turn without compact_now', async ($, 
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1')
   expect(w.submits).toEqual([])
   await w.clock.advance(1_499)
   expect(w.submits).toEqual([])
   await w.clock.advance(1)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('[self-compact 自检] 上一轮出现了节点信号（push），上下文 20%')
+  expect(w.submits[0].text).toContain('[self-compact 自检] 上一轮出现了节点信号（merge），上下文 20%')
   expectZhCriteria(w.submits[0].text)
   expect(w.submits[0].text).toContain('skip: <一句理由>')
-  expect(w.log().some(l => l.result === 'self-check' && l.kind === 'push')).toBe(true)
+  expect(w.log().some(l => l.result === 'self-check' && l.kind === 'merge')).toBe(true)
 })
 
 testZh('self-check: not after a turn that already called compact_now', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await call($, HANDOFF)
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
@@ -1536,7 +1554,7 @@ for (const [answer, name, reason] of SKIP_CASES) {
     const w = engine(on)
     await start($)
     await turnStart($, 't1')
-    await gitPush($)
+    await gitMerge($)
     await turnComplete($, 't1')
     await w.clock.advance(1_500)
     await turnStart($, 't2')
@@ -1551,7 +1569,7 @@ testZh('self-check: logs compacted and declined on the following turn', async ($
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   await turnStart($, 't2')
@@ -1560,7 +1578,7 @@ testZh('self-check: logs compacted and declined on the following turn', async ($
   expect(w.log().at(-1)?.reason).toBe('just pushed a small fix, no phase boundary')
   w.usage.tokens = 260_000
   await turnStart($, 't3')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't3')
   await w.clock.advance(1_500)
   await turnStart($, 't4')
@@ -1593,7 +1611,7 @@ testZh('self-check: a turn ending with a question still asks (completion summari
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1', false, '要不要现在合并？')
   await w.clock.advance(1_500)
   expect(w.submits.length).toBe(1)
@@ -1626,7 +1644,7 @@ testZh('self-check: skipped after AskUserQuestion', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
@@ -1637,13 +1655,13 @@ testZh('self-check: skipped for an aborted turn and cancelled by a new turn', as
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1', true)
   await w.clock.advance(5_000)
   expect(w.submits).toEqual([])
   // A turn starts within the debounce: the check is cancelled.
   await turnStart($, 't2')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't2')
   await w.clock.advance(1_000)
   await turnStart($, 't3')
@@ -1660,7 +1678,7 @@ testZh('self-check: rate-limited per kind and growth', async ($, on) => {
     await turnComplete($, id)
     await w.clock.advance(1_500)
   }
-  await turn('t1', gitPush)
+  await turn('t1', gitMerge)
   expect(w.submits.length).toBe(1)
   // The check turn itself: Claude declines without tools; no second check follows.
   await turnStart($, 't2')
@@ -1668,17 +1686,17 @@ testZh('self-check: rate-limited per kind and growth', async ($, on) => {
   await w.clock.advance(5_000)
   expect(w.submits.length).toBe(1)
   // Same kind, same size: rate-limited.
-  await turn('t3', gitPush)
+  await turn('t3', gitMerge)
   expect(w.submits.length).toBe(1)
   // Another kind is not.
   await turn('t4', gitTag)
   expect(w.submits.length).toBe(2)
   // Same kind after 5 points of growth.
   w.usage.tokens = 249_000
-  await turn('t5', gitPush)
+  await turn('t5', gitMerge)
   expect(w.submits.length).toBe(2)
   w.usage.tokens = 250_000
-  await turn('t6', gitPush)
+  await turn('t6', gitMerge)
   expect(w.submits.length).toBe(3)
   // Never twice in a row without tool activity.
   await turnStart($, 't7')
@@ -1691,7 +1709,7 @@ test('self-check: disabled by turnEndCheck=false', { options: { language: 'zh', 
   const w = engine(on, { tokens: 310_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   expect(r.context?.join(' ')).toContain('刚才的') // the nudge still works
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
@@ -1728,7 +1746,7 @@ test('autoNodes=false: no node nudge, no self-check, no topic hint', { options: 
   const w = engine(on, { tokens: 310_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
   expect(w.submits).toEqual([])
@@ -1786,7 +1804,7 @@ test('nudge text: says the gate passed and compaction does not stop the task', a
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
   expectEnCriteria(t)
   expect(t).toContain('does not stop or interrupt the task')
@@ -1796,7 +1814,7 @@ testZh('nudge text (zh): says the gate passed and compaction does not stop the t
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
   expectZhCriteria(t)
   expect(t).toContain('压缩不会打断任务')
@@ -1923,7 +1941,7 @@ testZh('self-check: weak node needs C(10), strong needs floor', async ($, on) =>
   }
   await turn('t1', gitCommit)
   expect(w.submits.length).toBe(0)
-  await turn('t2', gitPush)
+  await turn('t2', gitMerge)
   expect(w.submits.length).toBe(1)
   await turnStart($, 't3')
   await turnComplete($, 't3', false, '不压')

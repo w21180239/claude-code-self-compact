@@ -175,7 +175,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 实测表明，只靠工具描述，压缩从不会被触发：Claude 做完两阶段任务的第一阶段就继续往下走了。用户的要求是再也不用提压缩，所以触发由插件负责，判断仍交给 Claude。三个触发点都受 `autoNodes` 控制，沿用同一道门槛，且在 subagent、非交互会话、请求排队或压缩中、插件关闭时都不触发。
 
-**节点信号。** `detectNode(tool, input, result)` 是纯函数，输入是主会话里一次已完成且无错误的工具调用。强信号：`git push`、`git merge`、PR/MR 创建、评审、评论、关闭或合并、`gh issue comment`/`close`、`git tag`、通过 `gog`、`agent-slack`、`slack`、`outlook` 对外发消息（`send`、`reply`、`post`）、写入 `specs/` 或 `plans/` 下的 markdown、写入名为 `HANDOFF*`/`handoff*` 的文件、待办全部完成。弱信号：`git commit`、测试通过（`npm/pnpm/yarn/bun test`、`pytest`、`go test`、`cargo test`、`dotnet test`、`mvn`、`gradle`、`make test`/`check`）、新建 `.md`、后台 agent 启动、前台子代理返回。
+**节点信号。** `detectNode(tool, input, result)` 是纯函数，输入是主会话里一次已完成且无错误的工具调用。强信号：`git merge`、`git tag`、写入 `specs/` 或 `plans/` 下的 markdown、写入名为 `HANDOFF*`/`handoff*` 的文件、待办全部完成。弱信号：`git push`、PR/MR 创建、评审、评论、关闭或合并、`gh issue comment`/`close`、通过 `gog`、`agent-slack`、`slack`、`outlook` 对外发消息（`send`、`reply`、`post`）（自检对 60 次 push 拒绝了 45 次，58 次 PR 操作拒绝 42 次，40 次消息已发拒绝 33 次，所以它们要达到节点档才触发）、`git commit`、测试通过（`npm/pnpm/yarn/bun test`、`pytest`、`go test`、`cargo test`、`dotnet test`、`mvn`、`gradle`、`make test`/`check`）、新建 `.md`、后台 agent 启动、前台子代理返回。
 
 **回合中标记。** 门槛通过、无排队请求，且信号为强，或信号为弱且上下文不低于节点档时，在该工具的文本结果上附一行（否则附在下一个 prompt 的上下文里）：点明节点、给出上下文占比，并告诉 Claude 若阶段已收尾且没有在等用户回答，就在本轮结束前调用 `compact_now`。每回合一条。
 
