@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 - 2026-12-04
+
+- Added: fallback instructions for compactions the plugin did not start. A main-session `session.compact` that is not `plugin` and has empty instructions (112 of 391 in three weeks of logs: idle or auto) now carries a generic preamble, the language rules, the hot-skill line, the original request and the last handoff's standing orders and pending, within the 8,000-character cap. Typed `/compact <text>` and subagents are untouched. Log row `external` with `trigger` and `injected`.
+- Changed: the turn-end self-check skips, without spending its step, while an agent the main loop spawned is running or pending, or when the final answer ends with a question to the user, below the node tier (187 of 291 checks were declined: 39% for running agents or CI, 27% for a plain-text question).
+- Changed: `git push`, PR/MR actions and outgoing messages are weak node signals and need the node tier (the self-check declined 45 of 60 pushes, 42 of 58 PR actions, 33 of 40 sent messages). `git merge`, `git tag`, spec/plan, handoff and todos-done stay strong.
+- Changed: `tool-describe` is logged only when P changes (994 of 2677 log lines were repeats).
+- Changed: language drift ignores fenced code, blockquotes, inline code and URLs (about 46% of drift rows were quoted English), checks the first 3 post-compaction answers (`nth` in the row, still one row per compaction) and attaches the language line to the first 3 text tool results too.
+- Fixed: the first `compact_now` description of a session rendered percents against the 1M reference window, so with `autoCompactWindow` set it disagreed with `/context` (for example 16% where `/context` shows 41%). `session.start` now reads usage once (300 ms race) before registering the tool, `profile.json` keeps the last window and limit per model id (`models`) as the fallback, and a step that reads a different limit invalidates the description.
+
 ## 0.10.2 - 2026-12-04
 
 - Fixed: a user-confirmed compaction below the floor never ran. The executor re-checked the gate, found the context still below the floor and logged the request as `preempted` (auto-compact got there first). A confirmed request now counts as preempted only when the context has shrunk by at least 25k since the request.

@@ -67,7 +67,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
 
-**学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。
+**学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比新学到的 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。分层和所有百分比的基准是压缩窗口，与 `/context` 一致（按模型的 `autoCompactWindow`，例如 1M 模型上的 400k）。首次渲染时它就已知：`session.start` 在注册工具前读一次 usage，与 300 ms 超时竞速，错误吞掉（describe 钩子本身从不读 usage）。这次读取没赶上时，用该模型 id 上次见到的 `{ window, limit }`（`profile.json` 的 `models`，任一步读到不同组合就刷新）顶替，只有从未见过的模型才回退到 1M 的参照窗口。之后某一步读到不同的窗口或上限（`/model` 切换、设置变更）时，描述会像学到新 P 一样失效一次。
 
 **重型环境。** 截顶前 `C(workCalls)` 不低于 `urgentK` 时，说明环境（MCP、skill）很重，压缩收益很小。插件每个会话提示 Claude 一次，建议精简 MCP 服务或 skill。
 
@@ -119,15 +119,17 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 指令上限 8,000 字符。截断顺序：`done`，再是最早的用户消息，再是 `drop`、`lessons`、最初的需求、`decisions`、`artifacts`（从末尾）。`standing_orders`、`pending`、`next`、语言约定和热 skill 那一句永不截。
 
+**插件未发起的压缩。** 三周日志里 391 次主会话压缩中有 112 次是空闲或自动触发且不带指令，summarizer 没有交接单可循。对触发方不是 `plugin`（auto、manual、`precompute`）且 `instructions` 为空的主会话 `session.compact`，插件补一份兜底指令：通用前言（并非在节点上发起；用户指令逐字保留；列出未完成事项、后台任务和未回答的问题；路径、命令、报错和 ID 原样照抄；以「下一步」收尾）、语言约定、热 skill 行、已保存的最初需求，以及本会话此前排过交接单时该交接单的 `standing_orders` 和 `pending` 原文。同样受 8,000 字符上限约束（先去掉最初需求，再从末尾裁 `pending`）。`/compact` 后手敲的文字不会被替换，subagent 的压缩原样放行。每次这类压缩都记一行 `external`，带 `trigger` 和是否 `injected`。
+
 ## 语言约定
 
 用户用一种语言聊天，却要求代码、commit、PR、spec 和对外文字用别的语言，压缩时这个划分会丢：摘要用英文写，规则只是众多条目里的一条。所以 `compact_now` 有 `language` 字段，`{ chat, outputs[] }`：schema 里必填，校验时可选（格式不对按缺失处理，缺失永不阻止压缩）。
 
 `mergeLanguage(prev, given, detected)` 逐字段合并：本次给的非空值优先，其次是上一次压缩的，`chat` 最后回落到 `detectChatLang`，即最近 5 条真实用户消息里 CJK 字符占非空白字符 >= 30% 记 `zh`，否则 `en`，空输入返回 undefined，并按配置的界面语言写成语言名。`source` 记录 `chat` 的来源（`tool`、`inherited`、`detected`、`none`），在 `queued` 和 `done` 行里记为 `langSource`。插件自己提交的提示（续接消息、自检、提醒）不参与检测，也不进“最近消息”；续接消息前面多了语言行时仍能识别。合并后的约定存在会话状态里，每次压缩都保留；`resetConversation` 与其他按会话的状态一起清除（新会话、`/clear`、`/resume`）。
 
-四个载体让约定存活：交接文件（第一节“语言约定”）；压缩指令（一句话要求 summarizer 用对话语言写摘要、第一节是这一节、每条输出规则原样照抄，不受 8,000 字符上限截断）；续接消息的第一行；压缩后前 3 条真实用户提示（composer 或 bridge 来源，不含命令和插件提示）的上下文里各附一行简短约定。
+四个载体让约定存活：交接文件（第一节“语言约定”）；压缩指令（一句话要求 summarizer 用对话语言写摘要、第一节是这一节、每条输出规则原样照抄，不受 8,000 字符上限截断）；续接消息的第一行；压缩后前 3 条真实用户提示（composer 或 bridge 来源，不含命令和插件提示）以及前 3 条文本工具结果的上下文里各附一行简短约定（真实漂移出现在几分钟之后，表现为对着英文工具输出写英文旁白）。
 
-漂移检查：压缩后第一条非空的主会话助手回答（`turn.complete.answer`，该轮最终可见文字）按同样的 CJK 规则分类；与对话语言的类别（对话规则里先提到的中文或英文）不同时记一行 `lang-drift`，带 `expected` 和 `got`，每次压缩只记一次。只调用工具的轮次回答为空，跳过直到出现文字。
+漂移检查：压缩后前 3 条非空的主会话助手回答（`turn.complete.answer`，该轮最终可见文字）各自按同样的 CJK 规则分类，分类前先用 `stripQuoted` 去掉围栏代码块、引用行（`>`）、行内代码和 URL（早期记录里 46% 是中文夹着引用的英文草稿或代码）；类别与对话语言的类别（对话规则里先提到的中文或英文）不同时记一行 `lang-drift`，带 `expected`、`got` 和 `nth`（第几条回答，1 到 3），每次压缩只记一次。只调用工具的轮次回答为空，跳过直到出现文字。
 
 ## skill 工作集
 
@@ -175,11 +177,11 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 实测表明，只靠工具描述，压缩从不会被触发：Claude 做完两阶段任务的第一阶段就继续往下走了。用户的要求是再也不用提压缩，所以触发由插件负责，判断仍交给 Claude。三个触发点都受 `autoNodes` 控制，沿用同一道门槛，且在 subagent、非交互会话、请求排队或压缩中、插件关闭时都不触发。
 
-**节点信号。** `detectNode(tool, input, result)` 是纯函数，输入是主会话里一次已完成且无错误的工具调用。强信号：`git push`、`git merge`、PR/MR 创建、评审、评论、关闭或合并、`gh issue comment`/`close`、`git tag`、通过 `gog`、`agent-slack`、`slack`、`outlook` 对外发消息（`send`、`reply`、`post`）、写入 `specs/` 或 `plans/` 下的 markdown、写入名为 `HANDOFF*`/`handoff*` 的文件、待办全部完成。弱信号：`git commit`、测试通过（`npm/pnpm/yarn/bun test`、`pytest`、`go test`、`cargo test`、`dotnet test`、`mvn`、`gradle`、`make test`/`check`）、新建 `.md`、后台 agent 启动、前台子代理返回。
+**节点信号。** `detectNode(tool, input, result)` 是纯函数，输入是主会话里一次已完成且无错误的工具调用。强信号：`git merge`、`git tag`、写入 `specs/` 或 `plans/` 下的 markdown、写入名为 `HANDOFF*`/`handoff*` 的文件、待办全部完成。弱信号：`git push`、PR/MR 创建、评审、评论、关闭或合并、`gh issue comment`/`close`、通过 `gog`、`agent-slack`、`slack`、`outlook` 对外发消息（`send`、`reply`、`post`）（自检对 60 次 push 拒绝了 45 次，58 次 PR 操作拒绝 42 次，40 次消息已发拒绝 33 次，所以它们要达到节点档才触发）、`git commit`、测试通过（`npm/pnpm/yarn/bun test`、`pytest`、`go test`、`cargo test`、`dotnet test`、`mvn`、`gradle`、`make test`/`check`）、新建 `.md`、后台 agent 启动、前台子代理返回。
 
 **回合中标记。** 门槛通过、无排队请求，且信号为强，或信号为弱且上下文不低于节点档时，在该工具的文本结果上附一行（否则附在下一个 prompt 的上下文里）：点明节点、给出上下文占比，并告诉 Claude 若阶段已收尾且没有在等用户回答，就在本轮结束前调用 `compact_now`。每回合一条。
 
-**回合末自检。** 让整个流程全自动的兜底。主会话 `turn.complete` 时（未中止、交互式、门槛通过、无排队请求），按顺序检查：本轮是否出现节点信号；这一轮是否做了实活（主会话至少 `WORK_TURN_MIN_CALLS = 2` 次工具调用）且上下文不低于实活档 `C(workCalls)`；或上下文已到节点档以上仍未压缩。强节点信号要求到下限，弱信号要求到节点档。只有 `AskUserQuestion` 会抑制自检，末尾问号不会：收尾总结常常带问句，历史里的压缩正落在这些点上。每个触发点每涨 5 个百分点最多自检一次，两次自检之间没有工具活动则不连续自检。经过常规 1.5 秒防抖并空闲后，插件提交一条 prompt：阶段已收尾就调用 `compact_now`（若之后没有可自动继续的工作，`next` 写怎么处理用户最新一条消息，或一句收尾小结），否则回复 `skip: <一句理由>`。阈值只是必要条件：过线后三条都满足才压：（1）当前块已收尾；（2）接下来的工作不依赖上下文里的大段原文（正在逐行对照的 diff、刚读的长文件）；（3）剩余工作还够长，值得压一次。紧急档的提醒只保留第 1 条否决权。日志记录 `self-check`，下一个回合再记 `self-check:compacted` 或 `self-check:declined`；declined 行带 `reason`（`skip:` 之后的文字，截断到 200 字符；单独的 skip 没有 reason）。`turnEndCheck=false` 只关闭这一项。
+**回合末自检。** 让整个流程全自动的兜底。主会话 `turn.complete` 时（未中止、交互式、门槛通过、无排队请求），按顺序检查：本轮是否出现节点信号；这一轮是否做了实活（主会话至少 `WORK_TURN_MIN_CALLS = 2` 次工具调用）且上下文不低于实活档 `C(workCalls)`；或上下文已到节点档以上仍未压缩。强节点信号要求到下限，弱信号要求到节点档。`AskUserQuestion` 始终抑制自检。节点档以下还有两种情况会抑制，且不消耗该次自检名额：主循环派出的 agent 在 `$.agent.list()` 里仍是 `running` 或 `pending`，以及本轮最终回答以向用户的提问结尾（去掉围栏代码后的最后一个非空段落含 `?` 或 `？`）。三周日志里 291 次自检被拒绝了 187 次，其中 39% 是 agent 或 CI 还在跑，27% 是模型刚用纯文本问了用户。达到节点档后两者都不再抑制，因为上下文已经大到值得在下一个安静点压缩。每个触发点每涨 5 个百分点最多自检一次，两次自检之间没有工具活动则不连续自检。经过常规 1.5 秒防抖并空闲后，插件提交一条 prompt：阶段已收尾就调用 `compact_now`（若之后没有可自动继续的工作，`next` 写怎么处理用户最新一条消息，或一句收尾小结），否则回复 `skip: <一句理由>`。阈值只是必要条件：过线后三条都满足才压：（1）当前块已收尾；（2）接下来的工作不依赖上下文里的大段原文（正在逐行对照的 diff、刚读的长文件）；（3）剩余工作还够长，值得压一次。紧急档的提醒只保留第 1 条否决权。日志记录 `self-check`，下一个回合再记 `self-check:compacted` 或 `self-check:declined`；declined 行带 `reason`（`skip:` 之后的文字，截断到 200 字符；单独的 skip 没有 reason）。`turnEndCheck=false` 只关闭这一项。
 
 **新工作块提示。** 人工输入（composer 或 bridge）的 prompt，只要门槛通过且无排队请求，就给模型加一行：若这条消息开启新工作块（换话题，或停顿后重新接着做）且上一块已收尾，先调用 `compact_now`，`next` 写这条需求的要点。只看换话题会漏掉停顿场景：历史里大量 `/compact` 是在一块工作收尾之后、下一条指令之前手动敲的。
 
@@ -193,7 +195,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 超过约 2 MB 时，`log.jsonl` 会移到 `log.1.jsonl`，另起新文件；读不出来的日志原样保留，不会被覆盖。
 
-`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
+`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`）、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
 
 ## 语言
 

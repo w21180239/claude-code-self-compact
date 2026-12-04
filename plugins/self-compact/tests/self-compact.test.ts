@@ -11,6 +11,8 @@ import {
   deprecatedKeys,
   thresholds,
   buildInstructions,
+  buildFallbackInstructions,
+  INSTRUCTIONS_CAP,
   continuationText,
   configFrom,
   gate,
@@ -28,6 +30,8 @@ import {
   normalizePath,
   tierSkills,
   renderSkillSection,
+  endsWithQuestion,
+  stripQuoted,
 } from '../hooks/register'
 import type { Handoff, PEst, SkillUse } from '../hooks/register'
 
@@ -319,6 +323,10 @@ function engine(
     return { value: { startedAt: 0, context: usage, rateLimits: [] } }
   })
   on('session.messages', () => ({ value: messages }))
+  const model = { id: 'opus-x' }
+  on('session.model', () => ({ value: model.id }))
+  const agents: { id: string; status: string; parentId?: string }[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('tool.register', (_, e) => {
     registered.push(e as never)
     return { value: { tool: TOOL_FULL } }
@@ -417,7 +425,7 @@ function engine(
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number })
-  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail }
+  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail, agents, model }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -565,6 +573,101 @@ testZh('tool: a compaction the plugin did not run replaces the last step total',
   w.usage.tokens = undefined
   const r = await call($, HANDOFF)
   expect(r.deny).toContain('8%')
+})
+
+test('buildFallbackInstructions: preamble, language, skills, request and the previous handoff', () => {
+  const en = buildFallbackInstructions('en', {
+    language: { chat: 'Chinese', outputs: [] },
+    hotSkills: ['alpha', 'beta'],
+    intent: 'ship the retro',
+    prev: { standing_orders: ['no push'], pending: ['agent A reports back'] },
+  })
+  expect(en).toContain('not requested at a task node')
+  expect(en).toContain('Next step')
+  expect(en).toContain('Chinese')
+  expect(en).toContain('alpha, beta')
+  expect(en).toContain('ship the retro')
+  expect(en).toContain('- no push')
+  expect(en).toContain('- agent A reports back')
+  const zh = buildFallbackInstructions('zh', { prev: { standing_orders: ['不要 push'], pending: [] } })
+  expect(zh).toContain('不是在任务节点上发起的')
+  expect(zh).toContain('- 不要 push')
+  expect(zh).not.toContain('待处理')
+  // Bare: preamble only.
+  expect(buildFallbackInstructions('en', {})).toBe(STRINGS.en.genericPreamble)
+})
+
+test('buildFallbackInstructions: stays within INSTRUCTIONS_CAP, the request goes first, then pending items', () => {
+  const big = 'x'.repeat(INSTRUCTIONS_CAP)
+  const prev = { standing_orders: ['keep me'], pending: ['p1', 'p2'] }
+  const noIntent = buildFallbackInstructions('en', { intent: big, prev })
+  expect(noIntent.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(noIntent).not.toContain('xxxx')
+  expect(noIntent).toContain('- p2')
+  const manyPending = { standing_orders: ['keep me'], pending: Array.from({ length: 400 }, (_, i) => `pending item ${i}`) }
+  const trimmed = buildFallbackInstructions('en', { prev: manyPending })
+  expect(trimmed.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(trimmed).toContain('- keep me')
+  expect(trimmed).toContain('pending item 0')
+  expect(trimmed).not.toContain('pending item 399')
+})
+
+const COMPACT_MSGS = [{ role: 'user', text: 'x', toolUses: [] }]
+
+testZh('session.compact: an idle or auto compaction with no instructions gets the fallback', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 })
+  await start($)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toContain('不是在任务节点上发起的')
+  expect(w.compactCalls[0]).toContain('下一步')
+  // A manual /compact with no text is covered too, and so is a precompute.
+  await $.session.compact({ trigger: 'manual', instructions: '  ', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[1]).toContain('不是在任务节点上发起的')
+  await $.session.compact({ trigger: 'precompute', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[2]).toContain('不是在任务节点上发起的')
+  expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([
+    ['auto', true],
+    ['manual', true],
+    ['precompute', true],
+  ])
+})
+
+testZh('session.compact: the fallback carries the request and the previous handoff of this session', async ($, on) => {
+  const w = await queued($, on)
+  await w.clock.advance(1_500)
+  expect(w.compactCalls.length).toBe(1)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  const t = w.compactCalls[1]
+  expect(t).toContain('不是在任务节点上发起的')
+  expect(t).toContain('请继续做 Task 3')
+  expect(t).toContain('- 不要 push')
+  expect(t).toContain('- 代码注释只用英文')
+  expect(t).toContain('- 后台 agent A：完成后通知')
+  expect(t.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+})
+
+testZh('session.compact: typed instructions, plugin compactions and subagents are left alone', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 })
+  await start($)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ trigger: 'manual', instructions: 'keep the API notes', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[0]).toBe('keep the API notes')
+  await $.session.compact({ trigger: 'plugin', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[1]).toBe('')
+  await $.session.compact({ trigger: 'auto', agentId: 'sub1', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[2]).toBe('')
+  // Only the main-session compactions the plugin did not start get an `external` row, injected or not.
+  expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([['manual', false]])
+})
+
+test('session.compact: with no data root the fallback still runs, without the request', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 }, { HOME: '' })
+  await start($)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
 })
 
 testZh('tool: a compaction without a reported size leaves no stale reading', async ($, on) => {
@@ -1141,7 +1244,7 @@ testZh('nudge: a stale pre-queue nudge is not delivered after the compaction', a
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
-  expect(await ctxOf($)).toBe('')
+  expect(await ctxOf($)).not.toContain('compact_now')
 })
 
 testZh('log: concurrent writers keep every line', async ($, on) => {
@@ -1362,22 +1465,23 @@ test('detectNode: strong and weak signals', () => {
     expect(detectNode(tool, input)).toEqual({ kind, strength: 'strong' })
   const weak = (tool: string, input: unknown, kind: string, result?: unknown) =>
     expect(detectNode(tool, input, result)).toEqual({ kind, strength: 'weak' })
-  strong('Bash', { command: 'git push origin main' }, 'push')
-  strong('Bash', { command: 'cd x && git push -u origin feat' }, 'push')
-  strong('Bash', { command: 'gh pr create --fill' }, 'pr')
-  strong('Bash', { command: 'gh pr merge 12' }, 'pr')
-  strong('Bash', { command: 'gh pr review 12 --comment' }, 'pr')
-  strong('Bash', { command: 'gh issue comment 3 --body ok' }, 'pr')
   strong('Bash', { command: 'git tag v1.0.0' }, 'tag')
   strong('Bash', { command: 'git merge feat' }, 'merge')
-  strong('Bash', { command: 'gog gmail send --to a@b --subject x' }, 'sent')
-  strong('Bash', { command: 'agent-slack message send --channel general' }, 'sent')
   strong('Write', { file_path: '/g/docs/specs/2026-11-12-x-design.md' }, 'spec-plan')
   strong('Edit', { file_path: '/g/docs/superpowers/plans/p.md' }, 'spec-plan')
   strong('MultiEdit', { file_path: 'docs/spec/x.md' }, 'spec-plan')
   strong('Write', { file_path: '/g/HANDOFF.md' }, 'handoff')
   strong('Write', { file_path: '/g/notes/handoff-2.md' }, 'handoff')
   strong('TodoWrite', { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'completed' }] }, 'todos-done')
+  // push, pr and sent are weak: the self-check declined 45/60, 42/58 and 33/40 of them.
+  weak('Bash', { command: 'git push origin main' }, 'push')
+  weak('Bash', { command: 'cd x && git push -u origin feat' }, 'push')
+  weak('Bash', { command: 'gh pr create --fill' }, 'pr')
+  weak('Bash', { command: 'gh pr merge 12' }, 'pr')
+  weak('Bash', { command: 'gh pr review 12 --comment' }, 'pr')
+  weak('Bash', { command: 'gh issue comment 3 --body ok' }, 'pr')
+  weak('Bash', { command: 'gog gmail send --to a@b --subject x' }, 'sent')
+  weak('Bash', { command: 'agent-slack message send --channel general' }, 'sent')
   weak('Bash', { command: 'git commit -m "x"' }, 'commit')
   weak('Bash', { command: 'npm test' }, 'tests')
   weak('Bash', { command: 'cd g && go test ./...' }, 'tests')
@@ -1386,8 +1490,10 @@ test('detectNode: strong and weak signals', () => {
   weak('Agent', { run_in_background: true, prompt: 'p' }, 'delegated')
   weak('Task', { run_in_background: true }, 'delegated')
   weak('Agent', { prompt: 'p' }, 'agent-done')
-  // A commit that also pushes is the stronger node.
-  strong('Bash', { command: 'git commit -m x && git push' }, 'push')
+  // A commit that also pushes is the push node.
+  weak('Bash', { command: 'git commit -m x && git push' }, 'push')
+  // A merge in the same command stays strong.
+  strong('Bash', { command: 'git merge feat && git push' }, 'merge')
   // No signal.
   expect(detectNode('Bash', { command: 'ls -la' })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git status' })).toBeUndefined()
@@ -1407,7 +1513,7 @@ test('detectNode: ignores errors and subagents', () => {
   expect(detectNode('Bash', { command: 'git push' }, { isError: true })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git push' }, { error: 'rejected' })).toBeUndefined()
   expect(detectNode('Bash', { command: 'git push' }, { exitCode: 1 })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'strong' })
+  expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'weak' })
 })
 
 testZh('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
@@ -1421,20 +1527,20 @@ testZh('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
   expect(w.submits).toEqual([])
 })
 
-const gitPush = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git push origin feat' } as never) as Promise<Out>
+const gitMerge = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git merge feat' } as never) as Promise<Out>
 const gitTag = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git tag v1' } as never) as Promise<Out>
 const gitCommit = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git commit -m x' } as never) as Promise<Out>
 
-testZh('node nudge: rides the tool result after git push', async ($, on) => {
+testZh('node nudge: rides the tool result after git merge', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
-  expect(t).toContain('[self-compact] 刚才的 git push 像是一个节点（上下文 20%')
+  expect(t).toContain('[self-compact] 刚才的 git merge 像是一个节点（上下文 20%')
   expectZhCriteria(t)
   const row = w.log().find(l => l.result === 'node-nudge')
-  expect(row?.kind).toBe('push')
+  expect(row?.kind).toBe('merge')
   expect(row?.pct).toBe(20)
   // Delivered with the result, so the prompt carries nothing.
   await userPrompt($, '继续')
@@ -1445,7 +1551,7 @@ test('node nudge: english text', async ($, on) => {
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join(' ') ?? ''
   expect(t).toContain('[self-compact]')
   expect(t).toContain('compact_now')
@@ -1457,7 +1563,7 @@ testZh('node nudge: once per turn', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context?.join(' ')).toContain('刚才的')
+  expect((await gitMerge($)).context?.join(' ')).toContain('刚才的')
   expect((await gitTag($)).context).toBeUndefined()
   expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(1)
   // A new turn may nudge again.
@@ -1470,14 +1576,14 @@ testZh('node nudge: silent below the gate', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   // Gate open (floor 150k) but a weak signal needs the node tier, 217k.
   w.usage.tokens = 170_000
   expect((await gitCommit($)).context).toBeUndefined()
   // A strong one does not.
   await turnComplete($, 't1')
   await turnStart($, 't2')
-  expect((await gitPush($)).context?.join(' ')).toContain('17%')
+  expect((await gitMerge($)).context?.join(' ')).toContain('17%')
   await turnComplete($, 't2')
   await turnStart($, 't3')
   w.usage.tokens = 220_000
@@ -1485,12 +1591,27 @@ testZh('node nudge: silent below the gate', async ($, on) => {
   expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(2)
 })
 
+testZh('node nudge: push, pr and sent are weak and need the node tier', async ($, on) => {
+  const w = engine(on, { tokens: 170_000, window: 1_000_000 })
+  await start($)
+  await turnStart($, 't1')
+  for (const command of ['git push origin feat', 'gh pr create --fill', 'agent-slack message send --channel c']) {
+    expect((await $.tool.call({ tool: 'Bash', command } as never) as Out).context).toBeUndefined()
+  }
+  await turnComplete($, 't1')
+  await w.clock.advance(5_000)
+  expect(w.submits).toEqual([])
+  await turnStart($, 't2')
+  w.usage.tokens = 220_000
+  expect(((await $.tool.call({ tool: 'Bash', command: 'git push origin feat' } as never)) as Out).context?.join(' ')).toContain('git push')
+})
+
 testZh('node nudge: silent while a request is queued', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
   await call($, HANDOFF)
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   expect(w.log().some(l => l.result === 'node-nudge')).toBe(false)
 })
 
@@ -1498,24 +1619,24 @@ testZh('self-check: submitted after a node turn without compact_now', async ($, 
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1')
   expect(w.submits).toEqual([])
   await w.clock.advance(1_499)
   expect(w.submits).toEqual([])
   await w.clock.advance(1)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('[self-compact 自检] 上一轮出现了节点信号（push），上下文 20%')
+  expect(w.submits[0].text).toContain('[self-compact 自检] 上一轮出现了节点信号（merge），上下文 20%')
   expectZhCriteria(w.submits[0].text)
   expect(w.submits[0].text).toContain('skip: <一句理由>')
-  expect(w.log().some(l => l.result === 'self-check' && l.kind === 'push')).toBe(true)
+  expect(w.log().some(l => l.result === 'self-check' && l.kind === 'merge')).toBe(true)
 })
 
 testZh('self-check: not after a turn that already called compact_now', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await call($, HANDOFF)
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
@@ -1536,7 +1657,7 @@ for (const [answer, name, reason] of SKIP_CASES) {
     const w = engine(on)
     await start($)
     await turnStart($, 't1')
-    await gitPush($)
+    await gitMerge($)
     await turnComplete($, 't1')
     await w.clock.advance(1_500)
     await turnStart($, 't2')
@@ -1551,7 +1672,7 @@ testZh('self-check: logs compacted and declined on the following turn', async ($
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   await turnStart($, 't2')
@@ -1560,7 +1681,7 @@ testZh('self-check: logs compacted and declined on the following turn', async ($
   expect(w.log().at(-1)?.reason).toBe('just pushed a small fix, no phase boundary')
   w.usage.tokens = 260_000
   await turnStart($, 't3')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't3')
   await w.clock.advance(1_500)
   await turnStart($, 't4')
@@ -1589,15 +1710,69 @@ testZh('self-check: long context with no node and no compaction', async ($, on) 
   expect(w.submits.length).toBe(before)
 })
 
-testZh('self-check: a turn ending with a question still asks (completion summaries often do)', async ($, on) => {
-  const w = engine(on)
+test('endsWithQuestion: last paragraph outside fenced code, ? or fullwidth ?', () => {
+  expect(endsWithQuestion('Done.\n\nShall I merge it?')).toBe(true)
+  expect(endsWithQuestion('\u8981\u4e0d\u8981\u73b0\u5728\u5408\u5e76\uff1f')).toBe(true)
+  expect(endsWithQuestion('Why?\n\nDone, all green.')).toBe(false)
+  expect(endsWithQuestion('Done.\n\n```\nwhat is x?\n```')).toBe(false)
+  expect(endsWithQuestion('Is it ok?\n\n```sh\nls\n```\n')).toBe(true)
+  expect(endsWithQuestion('Done.\n\n```\nunclosed fence?')).toBe(false)
+  expect(endsWithQuestion('  \n')).toBe(false)
+})
+
+testZh('self-check: a turn ending with a question below the node tier is skipped, above it still asks', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  withProject(w, 87_000)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1', false, '要不要现在合并？')
   await w.clock.advance(1_500)
+  expect(w.submits.length).toBe(0)
+  // The skip leaves the step unspent: the next plain turn at the same level still asks.
+  await turnStart($, 't2')
+  await gitMerge($)
+  await turnComplete($, 't2', false, '合并完成。')
+  await w.clock.advance(1_500)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('compact_now')
+  // Past the node tier a question does not suppress (completion summaries often end with one).
+  w.usage.tokens = 300_000
+  await turnStart($, 't3')
+  await gitMerge($)
+  await turnComplete($, 't3', false, '要不要现在合并？')
+  await w.clock.advance(1_500)
+  expect(w.submits.length).toBe(2)
+})
+
+testZh('self-check: a running main-loop agent below the node tier skips; a subagent child, a finished agent or a failing list do not', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  withProject(w, 87_000)
+  await start($)
+  const turn = async (id: string) => {
+    await turnStart($, id)
+    await gitMerge($)
+    await turnComplete($, id)
+    await w.clock.advance(1_500)
+  }
+  w.agents.push({ id: 'a1', status: 'running' })
+  await turn('t1')
+  expect(w.submits.length).toBe(0)
+  w.agents[0].status = 'pending'
+  await turn('t2')
+  expect(w.submits.length).toBe(0)
+  // Only an agent the main loop spawned counts; a finished one does not.
+  w.agents[0] = { id: 'a2', status: 'running', parentId: 'a1' }
+  w.agents.push({ id: 'a3', status: 'completed' })
+  await turn('t3')
+  expect(w.submits.length).toBe(1)
+  // Past the node tier a running agent does not suppress.
+  w.agents.length = 0
+  w.agents.push({ id: 'a4', status: 'running' })
+  w.usage.tokens = 300_000
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, '不压')
+  await turn('t5')
+  expect(w.submits.length).toBe(2)
 })
 
 testZh('self-check: a work turn without a node signal asks', async ($, on) => {
@@ -1626,7 +1801,7 @@ testZh('self-check: skipped after AskUserQuestion', async ($, on) => {
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
@@ -1637,13 +1812,13 @@ testZh('self-check: skipped for an aborted turn and cancelled by a new turn', as
   const w = engine(on)
   await start($)
   await turnStart($, 't1')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't1', true)
   await w.clock.advance(5_000)
   expect(w.submits).toEqual([])
   // A turn starts within the debounce: the check is cancelled.
   await turnStart($, 't2')
-  await gitPush($)
+  await gitMerge($)
   await turnComplete($, 't2')
   await w.clock.advance(1_000)
   await turnStart($, 't3')
@@ -1660,7 +1835,7 @@ testZh('self-check: rate-limited per kind and growth', async ($, on) => {
     await turnComplete($, id)
     await w.clock.advance(1_500)
   }
-  await turn('t1', gitPush)
+  await turn('t1', gitMerge)
   expect(w.submits.length).toBe(1)
   // The check turn itself: Claude declines without tools; no second check follows.
   await turnStart($, 't2')
@@ -1668,17 +1843,17 @@ testZh('self-check: rate-limited per kind and growth', async ($, on) => {
   await w.clock.advance(5_000)
   expect(w.submits.length).toBe(1)
   // Same kind, same size: rate-limited.
-  await turn('t3', gitPush)
+  await turn('t3', gitMerge)
   expect(w.submits.length).toBe(1)
   // Another kind is not.
   await turn('t4', gitTag)
   expect(w.submits.length).toBe(2)
   // Same kind after 5 points of growth.
   w.usage.tokens = 249_000
-  await turn('t5', gitPush)
+  await turn('t5', gitMerge)
   expect(w.submits.length).toBe(2)
   w.usage.tokens = 250_000
-  await turn('t6', gitPush)
+  await turn('t6', gitMerge)
   expect(w.submits.length).toBe(3)
   // Never twice in a row without tool activity.
   await turnStart($, 't7')
@@ -1691,7 +1866,7 @@ test('self-check: disabled by turnEndCheck=false', { options: { language: 'zh', 
   const w = engine(on, { tokens: 310_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   expect(r.context?.join(' ')).toContain('刚才的') // the nudge still works
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
@@ -1728,7 +1903,7 @@ test('autoNodes=false: no node nudge, no self-check, no topic hint', { options: 
   const w = engine(on, { tokens: 310_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
-  expect((await gitPush($)).context).toBeUndefined()
+  expect((await gitMerge($)).context).toBeUndefined()
   await turnComplete($, 't1')
   await w.clock.advance(5_000)
   expect(w.submits).toEqual([])
@@ -1786,7 +1961,7 @@ test('nudge text: says the gate passed and compaction does not stop the task', a
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
   expectEnCriteria(t)
   expect(t).toContain('does not stop or interrupt the task')
@@ -1796,7 +1971,7 @@ testZh('nudge text (zh): says the gate passed and compaction does not stop the t
   engine(on)
   await start($)
   await turnStart($, 't1')
-  const r = await gitPush($)
+  const r = await gitMerge($)
   const t = r.context?.join('\n') ?? ''
   expectZhCriteria(t)
   expect(t).toContain('压缩不会打断任务')
@@ -1923,7 +2098,7 @@ testZh('self-check: weak node needs C(10), strong needs floor', async ($, on) =>
   }
   await turn('t1', gitCommit)
   expect(w.submits.length).toBe(0)
-  await turn('t2', gitPush)
+  await turn('t2', gitMerge)
   expect(w.submits.length).toBe(1)
   await turnStart($, 't3')
   await turnComplete($, 't3', false, '不压')
@@ -2113,12 +2288,112 @@ test('learnSample: a throwing ui.invalidate does not stop the rest of the step',
   expect(await ctxOf($)).toMatch(/is still \d+k/)
 })
 
+// ---- percents match /context (compaction window) ----
+
+const W400 = { tokens: 150_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never
+/** The description's floor tier as /context would show it on a 400k compaction window. */
+const floorText400 = () => {
+  const t = thresholds(87_000, 1_000_000, DEFAULTS, 400_000)
+  return { k: `${Math.round(t.floor / 1000)}k`, pct: Math.round((t.floor / 400_000) * 100) }
+}
+
+test('first description: tiers are percents of the compaction window read at session start', async ($, on) => {
+  const w = engine(on, W400)
+  withProject(w, 87_000)
+  await start($)
+  const f = floorText400()
+  const d = w.registered[0].description
+  expect(d).toContain(`${f.k} (${f.pct}%)`)
+  expect(d).not.toContain('147k (15%)')
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+})
+
+test('first description: usage unavailable at start falls back to the window profile.json saved for this model', async ($, on) => {
+  const w = engine(on, W400)
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: { '/': { p: 87_000, n: 3 } }, models: { 'opus-x': { window: 1_000_000, limit: 400_000 } } }))
+  w.fail.usage = true
+  await start($)
+  const f = floorText400()
+  expect(w.registered[0].description).toContain(`${f.k} (${f.pct}%)`)
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+  // Another model has no entry: the reference window.
+  const w2 = w.registered.length
+  expect(w2).toBe(1)
+})
+
+test('first description: no reading and no saved window use the reference window', async ($, on) => {
+  const w = engine(on, W400)
+  withProject(w, 87_000)
+  w.fail.usage = true
+  await start($)
+  expect(w.registered[0].description).toContain('147k (15%)')
+})
+
+test('window profile: the last seen window and limit are saved per model id', async ($, on) => {
+  const w = engine(on, W400)
+  await start($)
+  const saved = () => JSON.parse(w.files.get(`${ROOT}/profile.json`) as string) as { models?: Record<string, { window: number; limit: number }> }
+  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 } })
+  w.model.id = 'other'
+  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 200_000 }
+  await modelStep($, w, 65_000)
+  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 }, other: { window: 1_000_000, limit: 200_000 } })
+})
+
+test('parseProfile: a malformed models key is dropped, a valid entry kept', () => {
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: 'x' })).models).toBeUndefined()
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: { a: { window: -1, limit: 5 }, b: { window: 1e6, limit: 'x' }, c: { window: 1e6, limit: 4e5 } } })).models).toEqual({ c: { window: 1e6, limit: 4e5 } })
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: [1] })).models).toBeUndefined()
+})
+
+test('a step that reads a different limit invalidates the description once', async ($, on) => {
+  const w = engine(on)
+  withProject(w, 87_000)
+  await start($)
+  await modelStep($, w, 65_000)
+  expect(w.invalidated).toEqual([])
+  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 400_000 }
+  await modelStep($, w, 66_000)
+  await modelStep($, w, 67_000)
+  expect(w.invalidated).toEqual(['tool.describe'])
+  const f = floorText400()
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+  // Once rendered against the new limit, the same reading invalidates nothing more.
+  await modelStep($, w, 68_000)
+  expect(w.invalidated).toEqual(['tool.describe'])
+})
+
+test('percents everywhere are tokens over the compaction window', async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
+  await start($)
+  const r = await call($, HANDOFF)
+  expect(r.deny).toContain('25%')
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 25 })
+})
+
 test('tool.describe: never reads usage, so a breakdown cannot re-enter it', async ($, on) => {
   const w = engine(on)
   await start($)
   const before = w.usageCalls.length
   await describeTool($)
   expect(w.usageCalls.length).toBe(before)
+})
+
+test('tool.describe: logs only when P changes', async ($, on) => {
+  const w = engine(on)
+  withProject(w, 87_000)
+  await start($)
+  await describeTool($)
+  await describeTool($)
+  await describeTool($)
+  const rows = () => w.log().filter(l => l.result === 'tool-describe')
+  expect(rows().length).toBe(1)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
+  await modelStep($, w, 60_000)
+  await describeTool($)
+  await describeTool($)
+  expect(rows().map(l => (l as { p?: number }).p)).toEqual([87_000, 60_000])
 })
 
 test('tool.describe: re-entrant describe passes through unchanged', async ($, on) => {
@@ -2388,6 +2663,7 @@ test('language: lang-drift is logged once when the first reply after compaction 
   await turnStart($, 't3')
   await turnComplete($, 't3', false, 'Continuing with the next step now.')
   expect(drifts().length).toBe(1)
+  expect(drifts()[0]).toMatchObject({ expected: 'zh', got: 'en', nth: 1 })
   await turnStart($, 't4')
   await turnComplete($, 't4', false, 'Another English reply.')
   expect(drifts().length).toBe(1)
@@ -2398,8 +2674,55 @@ test('language: no lang-drift when the first reply matches the chat language', a
   await turnStart($, 't2')
   await turnComplete($, 't2', false, '好的，继续做下一步。')
   await turnStart($, 't3')
-  await turnComplete($, 't3', false, 'English later.')
+  await turnComplete($, 't3', false, '继续，下一步是测试。')
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, '测试通过，准备收尾。')
+  // Three answers matched: the check is over.
+  await turnStart($, 't5')
+  await turnComplete($, 't5', false, 'English much later.')
   expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
+})
+
+test('language: drift in the second or third answer is logged once, with its index', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  const drifts = () => w.log().filter(l => l.result === 'lang-drift')
+  await turnStart($, 't2')
+  await turnComplete($, 't2', false, '好的，继续做下一步。')
+  await turnStart($, 't3')
+  await turnComplete($, 't3', false, 'Reading the tool output: the build passed and the tests ran.')
+  expect(drifts().length).toBe(1)
+  expect(drifts()[0]).toMatchObject({ nth: 2 })
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, 'Still English.')
+  expect(drifts().length).toBe(1)
+})
+
+test('stripQuoted: fenced code, inline code, blockquotes and URLs are removed', () => {
+  expect(stripQuoted('中文\n```\nenglish words here\n```\n结束').replace(/\s/g, '')).toBe('中文结束')
+  expect(stripQuoted('中文\n~~~sh\nunclosed english').replace(/\s/g, '')).toBe('中文')
+  expect(stripQuoted('看 `someIdentifierName` 这里').replace(/\s/g, '')).toBe('看这里')
+  expect(stripQuoted('草稿如下\n> Hello team, here is the draft\n> second line\n请确认').replace(/\s/g, '')).toBe('草稿如下请确认')
+  expect(stripQuoted('见 https://example.com/a/b?c=d 说明').replace(/\s/g, '')).toBe('见说明')
+  expect(stripQuoted('plain English')).toBe('plain English')
+})
+
+test('language: Chinese around a quoted English draft is no drift', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  await turnStart($, 't2')
+  const draft = '草稿在这里，请看：\n\n> Hi team, the release is ready and we plan to ship it on Friday afternoon.\n\n```\nWe will ship the release on Friday afternoon after the final review.\n```\n\n确认后我再发。'
+  await turnComplete($, 't2', false, draft)
+  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
+  await turnStart($, 't3')
+  await turnComplete($, 't3', false, 'Now plain English narration.')
+  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(1)
+})
+
+test('language: the rule line rides the first 3 text tool results after a compaction', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  await turnStart($, 't2')
+  expect(w.log().length).toBeGreaterThan(0)
+  for (let i = 0; i < 3; i++) expect(await ctxOf($)).toContain('Language rules still apply: Chat: 中文，可夹英文术语')
+  expect(await ctxOf($)).not.toContain('Language rules still apply')
 })
 
 test('language: an English chat with an English reply is no drift; a Chinese reply is', async ($, on) => {

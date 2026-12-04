@@ -85,6 +85,8 @@ type Strings = {
   topicSwitch: (pct: number) => string
   stopReason: string
   preamble: string
+  genericPreamble: string
+  prevHandoff: string
   tail: (path: string) => string
   none: string
   hTitle: (node: string) => string
@@ -234,6 +236,11 @@ export const STRINGS: Record<Lang, Strings> = {
       'keep "Standing orders" verbatim, never paraphrase; list every "Pending" item with how it reports back; end the summary with "Next step". ' +
       'Copy exactly, never paraphrase: file paths with line numbers, function signatures and load-bearing code lines, error strings, numbers and IDs, the original request and how the goal changed since. ' +
       'Drop: logs whose result is already stated, repeated reads of the same file, the step-by-step path to a conclusion, and dead ends (keep the lesson of each in one line).',
+    genericPreamble:
+      'This compaction was not requested at a task node (idle or automatic), so no handoff was written. Write the summary so work can resume without the transcript: ' +
+      'keep every instruction the user gave verbatim, never paraphrase; list open items, running background tasks and any question still waiting for the user\'s answer, each with how it reports back; ' +
+      'copy file paths, commands, error strings and IDs exactly; end the summary with "Next step".',
+    prevHandoff: 'Carried over from the previous handoff of this session (check against the transcript; drop what is finished):',
     tail: path => `Full handoff written to: ${path} (readable after compaction)`,
     none: '(none)',
     hTitle: node => `# Node handoff: ${node}`,
@@ -378,6 +385,11 @@ After "Queued", end the turn now: one line, call no more tools.
       '「常驻指令」逐字保留，不要转述；「待处理」每一项都要列出，写明各自如何回报；摘要以「下一步」收尾。' +
       '以下内容原样照抄、不要转述：带行号的文件路径、函数签名和关键代码行、报错原文、数值和 ID、用户最初的需求及之后目标的变化。' +
       '可以丢掉：结论已写明的日志、同一文件的重复读取、得出结论的逐步过程、走不通的路（每条留一行教训）。',
+    genericPreamble:
+      '这次压缩不是在任务节点上发起的（空闲或自动触发），没有写交接单。请把摘要写到无需原始对话也能接着干：' +
+      '用户给过的每一条指令逐字保留，不要转述；列出未完成事项、仍在运行的后台任务、以及还在等用户回答的问题，各写明如何回报；' +
+      '文件路径、命令、报错原文和 ID 原样照抄；摘要以「下一步」收尾。',
+    prevHandoff: '以下沿用本会话上一份交接单（请对照对话核实，已完成的可丢）：',
     tail: path => `完整交接单已写入：${path}（压缩后可回读）`,
     none: '（无）',
     hTitle: node => `# 节点交接：${node}`,
@@ -521,6 +533,7 @@ export function currentThresholds(window: number, limit?: number): Thresholds {
 
 // Window assumed where the engine has not reported one (the tool description at session start).
 const REF_WINDOW = 1_000_000
+const PRIME_TIMEOUT_MS = 300
 const tiers = (cfg: Config, t?: Thresholds): Thresholds => t ?? thresholds(pickP(state.profile, state.cwd ?? '', state.sessionP, state.baseline), REF_WINDOW, cfg)
 
 /** "213k (21%)", full-width brackets in Chinese. */
@@ -753,6 +766,15 @@ export type ChatLang = 'zh' | 'en'
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g
 export const CJK_RATIO = 0.3
 
+/** Text the author quoted rather than wrote: fenced code (an unclosed fence runs to the end), blockquote lines, inline code spans and URLs. 46% of drift rows were Chinese prose around a quoted English draft or code. */
+export function stripQuoted(text: string): string {
+  return text
+    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1[`~]*|$)/g, ' ')
+    .replace(/^[ \t]*>.*$/gm, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+}
+
 /** 'zh' when CJK characters are at least CJK_RATIO of the non-space characters, else 'en'; undefined for empty text. */
 export function dominantLang(text: string): ChatLang | undefined {
   const chars = text.replace(/\s/g, '')
@@ -835,6 +857,42 @@ export function buildInstructions(
   while (!fits() && cur.decisions.length > 0) cur = { ...cur, decisions: cur.decisions.slice(0, -1) }
   while (!fits() && cur.artifacts.length > 0) cur = { ...cur, artifacts: cur.artifacts.slice(0, -1) }
   return build(cur, msgs, it)
+}
+
+/**
+ * Instructions for a compaction the plugin did not start (idle, auto or manual without text): the generic preamble, the language rules, the hot-skill line,
+ * the session's original request and the previous handoff's standing orders and pending. Within INSTRUCTIONS_CAP: the request goes first, then the pending tail.
+ */
+export function buildFallbackInstructions(
+  lang: Lang,
+  o: { language?: LangRules; hotSkills?: readonly string[]; intent?: string; prev?: Pick<Handoff, 'standing_orders' | 'pending'> },
+): string {
+  const t = STRINGS[lang]
+  const hot = o.hotSkills ?? []
+  const shown = hot.slice(0, MAX_HOT_NAMES).join(', ')
+  const listed = hot.length > MAX_HOT_NAMES ? `${shown} ${t.skillMore(hot.length - MAX_HOT_NAMES)}` : shown
+  const head = [
+    t.genericPreamble,
+    ...(hasLang(o.language) ? [t.langInstruction(o.language.chat === '' ? undefined : o.language.chat)] : []),
+    ...(hot.length > 0 ? [t.skillInstruction(listed)] : []),
+  ]
+  const build = (intent: string | undefined, pending: readonly string[]): string => {
+    const out = [...head]
+    if (intent !== undefined) out.push(`## ${t.hIntent}`, fenced(intent))
+    const prev = o.prev
+    if (prev !== undefined && (prev.standing_orders.length > 0 || pending.length > 0)) {
+      out.push(t.prevHandoff)
+      if (prev.standing_orders.length > 0) out.push(`## ${t.hStanding}`, bullets(prev.standing_orders))
+      if (pending.length > 0) out.push(`## ${t.hPending}`, bullets(pending))
+    }
+    return out.join('\n\n')
+  }
+  let intent = o.intent
+  let pending = o.prev?.pending ?? []
+  if (build(intent, pending).length > INSTRUCTIONS_CAP) intent = undefined
+  while (build(intent, pending).length > INSTRUCTIONS_CAP && pending.length > 0) pending = pending.slice(0, -1)
+  const text = build(intent, pending)
+  return text.length > INSTRUCTIONS_CAP ? `${text.slice(0, INSTRUCTIONS_CAP - 6)}\n[...]` : text
 }
 
 export type Continuation = {
@@ -1096,14 +1154,15 @@ export type NodeKind =
   | 'agent-done'
 export type NodeSignal = { kind: NodeKind; strength: 'strong' | 'weak' }
 
-const STRONG_BASH: readonly [RegExp, NodeKind][] = [
-  [/\bgit\s+push\b/, 'push'],
-  [/\b(gh\s+pr|glab\s+mr)\s+(create|merge|review|comment|close)\b/, 'pr'],
-  [/\bgh\s+issue\s+(comment|close)\b/, 'pr'],
-  [/\bgit\s+tag\b/, 'tag'],
-  [/\bgit\s+merge\b(?!-)/, 'merge'],
+// push, pr and sent are weak: the self-check declined 45/60, 42/58 and 33/40 of them (a push or reply rarely closes a block). Strong entries come first so a compound command reports its strongest node.
+const BASH_NODES: readonly [RegExp, NodeKind, NodeSignal['strength']][] = [
+  [/\bgit\s+tag\b/, 'tag', 'strong'],
+  [/\bgit\s+merge\b(?!-)/, 'merge', 'strong'],
+  [/\bgit\s+push\b/, 'push', 'weak'],
+  [/\b(gh\s+pr|glab\s+mr)\s+(create|merge|review|comment|close)\b/, 'pr', 'weak'],
+  [/\bgh\s+issue\s+(comment|close)\b/, 'pr', 'weak'],
   // Outbound messages: the "sent a message / replied" node in the design's list.
-  [/\b(gog|agent-slack|slack|outlook)\b[^|;&\n]*\s(send|reply|post)\b/, 'sent'],
+  [/\b(gog|agent-slack|slack|outlook)\b[^|;&\n]*\s(send|reply|post)\b/, 'sent', 'weak'],
 ]
 const SPEC_PLAN_PATH = /(^|\/)(specs?|plans?)\/[^/]+\.md$/
 const HANDOFF_BASENAME = /^(HANDOFF|handoff)/
@@ -1142,7 +1201,7 @@ export function detectNode(tool: string, input: unknown, result?: unknown): Node
   if (tool === 'Bash') {
     const cmd = inp.command
     if (typeof cmd !== 'string') return undefined
-    for (const [re, kind] of STRONG_BASH) if (re.test(cmd)) return strong(kind)
+    for (const [re, kind, strength] of BASH_NODES) if (re.test(cmd)) return strength === 'strong' ? strong(kind) : weak(kind)
     if (COMMIT_CMD.test(cmd)) return weak('commit')
     return TESTS_CMD.test(cmd) ? weak('tests') : undefined
   }
@@ -1206,6 +1265,11 @@ type State = {
   window?: number
   /** Last auto-compact limit read by usageOf (breakdown.maxTokens). */
   limit?: number
+  /** The main model's id, the key of profile.models. */
+  model?: string
+  /** The window/limit the cached description was rendered with, and the one an invalidate was last requested for. */
+  describedBasis?: string
+  invalidatedFor?: string
   // Context tokens of the last main-loop request, for when the engine cannot measure.
   lastStepTokens?: number
   seq: number
@@ -1245,10 +1309,15 @@ type State = {
   exitTurn: boolean
   // Language rules of the last compaction request: kept across compactions, cleared with the conversation.
   lang?: LangRules
+  // The last handoff this session queued: feeds the instructions of a compaction the plugin did not start.
+  lastHandoff?: Handoff
   // Real user turns still owed the rule line after a compaction.
   langTurns: number
-  // Chat language class the first assistant reply after a compaction is checked against.
+  // Chat language class the first DRIFT_CHECK_ANSWERS assistant answers after a compaction are checked against, and how many were seen.
   driftExpect?: ChatLang
+  driftSeen: number
+  // Text tool results still owed the rule line after a compaction.
+  langToolResults: number
   // Skills loaded this session by name, the main-request counter, and the last compaction's snapshot for ref-miss learning.
   skills: Map<string, SkillUse>
   reqs: number
@@ -1288,6 +1357,8 @@ export const state: State = {
   awaitingExit: false,
   exitTurn: false,
   langTurns: 0,
+  driftSeen: 0,
+  langToolResults: 0,
   skills: new Map(),
   reqs: 0,
   roots: new Map(),
@@ -1341,6 +1412,9 @@ type LogLine = {
   pSample?: number
   p?: number
   langSource?: string
+  trigger?: string
+  injected?: boolean
+  nth?: number
   expected?: string
   got?: string
   skill?: string
@@ -1385,7 +1459,10 @@ async function dataRoot($: Dollar): Promise<string | undefined> {
 // ---- profile ----
 
 export type PEst = { p: number; n: number; out?: { dir: 1 | -1; samples: number[] } }
-export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior> }
+export type ModelWindow = { window: number; limit: number }
+// Last seen window and compaction limit per model id: the fallback for the first description of a session.
+export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior>; models?: Record<string, ModelWindow> }
+const MAX_MODELS = 20
 
 const OUTLIER_FRAC = 0.5
 const OUTLIER_RESET = 3
@@ -1441,11 +1518,13 @@ export function parseProfile(text: string | undefined): Profile {
     const raw = typeof r.byProject === 'object' && r.byProject !== null && !Array.isArray(r.byProject) ? r.byProject : {}
     const byProject: Record<string, PEst> = {}
     for (const [key, est] of Object.entries(raw)) if (key !== '__proto__' && validEst(est)) byProject[key] = est
-    const { global: g, skills: rawSkills, ...rest } = r
+    const { global: g, skills: rawSkills, models: rawModels, ...rest } = r
     const skills = parseSkillPriors(rawSkills)
+    const models = parseModels(rawModels)
     const out: Profile = { ...rest, byProject }
     if (validEst(g)) out.global = g
     if (skills !== undefined) out.skills = skills
+    if (models !== undefined) out.models = models
     return out
   } catch {
     return { byProject: {} }
@@ -1463,6 +1542,18 @@ async function loadProfile($: Dollar): Promise<Profile> {
   } catch {
     return { byProject: {} }
   }
+}
+
+const validWindow = (v: unknown): v is ModelWindow => {
+  const m = v as ModelWindow
+  return typeof v === 'object' && v !== null && Number.isFinite(m.window) && m.window > 0 && Number.isFinite(m.limit) && m.limit > 0
+}
+
+function parseModels(v: unknown): Record<string, ModelWindow> | undefined {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined
+  const out: Record<string, ModelWindow> = {}
+  for (const [key, m] of Object.entries(v)) if (key !== '__proto__' && validWindow(m)) out[key] = { window: m.window, limit: m.limit }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /** Re-reads profile.json, applies `mutate`, writes it back; queued behind log writes, never throws. An unreadable file is left alone. */
@@ -1562,6 +1653,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   const tiers = tierSkills([...state.skills.values()], h.keep_skills ?? [], h.drop_skills ?? [], state.reqs, state.cfg.hotWindow, state.profile.skills ?? {})
   state.seq = n
   state.lang = h.language
+  state.lastHandoff = h
   state.pending = {
     h,
     instructions: buildInstructions(h, msgs, path, state.cfg.language, intent, tiers.hot.map(s => s.name)),
@@ -1581,6 +1673,27 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   $.ui.status(S().statusQueued(v.h.node))
   await logLine($, { node: v.h.node, pct: g.pct, result: 'queued', langSource: merged.source })
   return { result: S().queued(g.pct) }
+}
+
+/** Instructions for a main compaction the plugin did not start; built from what the plugin already holds. */
+async function fallbackInstructions($: Dollar): Promise<string> {
+  let intent: string | undefined
+  try {
+    const root = await dataRoot($)
+    if (root !== undefined) {
+      const path = `${root}/${await $.session.id()}/intent.md`
+      if (await $.fs.exists(path)) {
+        const saved = await $.fs.read(path)
+        if (typeof saved === 'string' && saved !== '') intent = saved
+      }
+    }
+  } catch {
+    // The original request is a nice-to-have.
+  }
+  await state.trackQueue
+  const prev = state.lastHandoff
+  const tiers = tierSkills([...state.skills.values()], prev?.keep_skills ?? [], prev?.drop_skills ?? [], state.reqs, state.cfg.hotWindow, state.profile.skills ?? {})
+  return buildFallbackInstructions(state.cfg.language, { language: state.lang, hotSkills: tiers.hot.map(x => x.name), intent, prev })
 }
 
 /** Results the model reads as plain text; other shapes cannot carry a trailing note reliably. */
@@ -1622,6 +1735,9 @@ async function dropPending($: Dollar, p: Pending, line: Omit<LogLine, 'node' | '
 
 // Real user turns after a compaction that get the language rule line appended.
 export const LANG_REINFORCE_TURNS = 3
+// Real drift shows a few minutes in (English narration over English tool output), not in the first answer; the rule line also rides the first text tool results.
+export const LANG_REINFORCE_RESULTS = 3
+export const DRIFT_CHECK_ANSWERS = 3
 
 function sendContinuation($: Dollar, p: Pending, beforePct: number, afterPct: number | undefined, skills?: string): void {
   const text = continuationText(
@@ -1640,7 +1756,9 @@ function sendContinuation($: Dollar, p: Pending, beforePct: number, afterPct: nu
     state.cfg.language,
   )
   state.langTurns = hasLang(p.h.language) ? LANG_REINFORCE_TURNS : 0
+  state.langToolResults = hasLang(p.h.language) ? LANG_REINFORCE_RESULTS : 0
   state.driftExpect = p.h.language !== undefined ? chatClass(p.h.language.chat) : undefined
+  state.driftSeen = 0
   // Not awaited: submit resolves only once the next turn starts.
   void Promise.resolve($.prompt.submit({ text })).catch(() => {})
 }
@@ -1889,16 +2007,93 @@ async function usageOf($: Dollar): Promise<Usage> {
   const cap = typeof max === 'number' && max > 0 ? max : undefined
   const window = context.window || cap
   const limit = cap !== undefined && window ? Math.min(cap, window) : window
+  const changed = window !== undefined && (state.window !== window || state.limit !== limit)
   if (window) state.window = window
   if (limit) state.limit = limit
+  if (changed) {
+    await rememberWindow($, window, limit)
+    stalePercents($, window, limit)
+  }
   return contextOf({ tokens: context.tokens, window, limit })
+}
+
+const basisKey = (window: number, limit?: number): string => `${window}/${limit ?? window}`
+
+/** What the tool description is rendered against: the last read, else this model's last seen, else REF_WINDOW. describe must never read usage itself. */
+function describeBasis(): { window: number; limit?: number } {
+  if (state.window) return { window: state.window, limit: state.limit }
+  const m = state.model !== undefined ? state.profile.models?.[state.model] : undefined
+  return m ?? { window: REF_WINDOW }
+}
+
+function describeNow(): string {
+  const b = describeBasis()
+  state.describedBasis = basisKey(b.window, b.limit)
+  return S().description(state.cfg, currentThresholds(b.window, b.limit))
+}
+
+/** A new window or limit (a /model switch, a settings change) rewrites the cached description at the next compaction, as a learned P does. */
+function stalePercents($: Dollar, window: number, limit?: number): void {
+  const key = basisKey(window, limit)
+  if (state.describedBasis === undefined || key === state.describedBasis || key === state.invalidatedFor) return
+  state.invalidatedFor = key
+  try {
+    $.ui.invalidate('tool.describe')
+  } catch {
+    // The old description stays until the next session.
+  }
+}
+
+/** Stores the window and limit just read under the main model's id. Best effort. */
+async function rememberWindow($: Dollar, window: number, limit?: number): Promise<void> {
+  try {
+    const model = await $.session.model()
+    if (typeof model !== 'string' || model === '') return
+    state.model = model
+    const seen: ModelWindow = { window, limit: limit ?? window }
+    const cur = state.profile.models?.[model]
+    if (cur !== undefined && cur.window === seen.window && cur.limit === seen.limit) return
+    const put = (p: Profile) => {
+      const models = { ...p.models }
+      delete models[model]
+      models[model] = seen
+      for (const key of Object.keys(models)) if (Object.keys(models).length > MAX_MODELS) delete models[key]
+      p.models = models
+    }
+    put(state.profile)
+    await saveProfile($, put)
+  } catch {
+    // The fallback is a nicety.
+  }
+}
+
+/** Session start: the model's id and one usage read, raced against a short timeout (usage may be slow before the first request); errors are swallowed. */
+async function primeWindow($: Dollar): Promise<void> {
+  let timer: Timer | undefined
+  const timeout = new Promise<void>(resolve => {
+    timer = $.clock.after(PRIME_TIMEOUT_MS, resolve)
+  })
+  const read = (async () => {
+    try {
+      const model = await $.session.model()
+      if (typeof model === 'string' && model !== '') state.model = model
+    } catch {
+      // No model id: no per-model fallback.
+    }
+    await usageOf($)
+  })().catch(() => {})
+  try {
+    await Promise.race([read, timeout])
+  } finally {
+    timer?.cancel()
+  }
 }
 
 /** Registers compact_now; the `tool.describe` hook keeps its text current. */
 async function registerTool($: Dollar): Promise<void> {
   await $.tool.register({
     name: TOOL,
-    description: S().description(state.cfg, currentThresholds(state.window ?? REF_WINDOW, state.limit)),
+    description: describeNow(),
     inputSchema: inputSchema(S()),
     isDeferred: false,
   })
@@ -1999,8 +2194,11 @@ function resetConversation(): void {
   state.waitingNextTurn = false
   state.finalTry = false
   state.lang = undefined
+  state.lastHandoff = undefined
   state.langTurns = 0
   state.driftExpect = undefined
+  state.driftSeen = 0
+  state.langToolResults = 0
   state.skills.clear()
   state.roots.clear()
   state.reqs = 0
@@ -2081,12 +2279,34 @@ async function onNodeSignal($: Dollar, e: Record<string, unknown>, r: unknown): 
 // A main turn with at least this many tool calls did a block of work.
 export const WORK_TURN_MIN_CALLS = 2
 
+/** Whether the last non-empty paragraph of an answer, fenced code removed, asks the user something (`?` or a fullwidth question mark). */
+export function endsWithQuestion(answer: string): boolean {
+  const paras = answer
+    .replace(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/g, '')
+    .split(/\n\s*\n/)
+    .map(x => x.trim())
+    .filter(x => x !== '')
+  const last = paras.at(-1)
+  return last !== undefined && /[?\uff1f]/.test(last)
+}
+
+/** A background agent the main loop spawned is still working: the check would be declined ("agents still running"). */
+async function mainAgentsRunning($: Dollar): Promise<boolean> {
+  try {
+    return (await $.agent.list()).some(a => a.parentId === undefined && (a.status === 'running' || a.status === 'pending'))
+  } catch {
+    return false
+  }
+}
+
 /** Turn-end fallback: after a node, a block of work or a long uncompacted stretch, ask Claude once whether to compact. */
-async function scheduleSelfCheck($: Dollar): Promise<void> {
+async function scheduleSelfCheck($: Dollar, answer = ''): Promise<void> {
   if (!state.cfg.turnEndCheck || state.compactCalled || state.idleSinceCheck) return
   if (state.lastTool === 'AskUserQuestion') return
   const g = await triggerGate($)
   if (g === undefined) return
+  // Below the node tier, 39% of declines were running agents or CI and 27% a plain-text question to the user. Skipping leaves the check step unspent.
+  if (g.tokens < g.t.node && (endsWithQuestion(answer) || (await mainAgentsRunning($)))) return
   const sig = state.turnSignal
   const weakOk = g.tokens >= g.t.node
   let key: string
@@ -2150,11 +2370,15 @@ export const register: Register = (on, options) => {
     state.profile = await loadProfile($)
     const stale = deprecatedKeys(options as Record<string, unknown> | undefined)
     if (stale.length > 0) await logLine($, { result: 'deprecated', reason: stale.join(',') })
+    // So the first description already carries the compaction window /context shows.
+    await primeWindow($)
     await registerTool($)
     return next(e)
   })
 
   let describing = false
+  // Describe re-runs after every invalidate; log only a changed P (994 of 2677 log lines were repeats).
+  let lastDescribedP: number | undefined
 
   // The engine caches the answer until `$.ui.invalidate('tool.describe')`; a changed one reaches the model at the next compaction.
   on('tool.describe', { tool: TOOL_FULL }, async ($, e, next) => {
@@ -2162,8 +2386,13 @@ export const register: Register = (on, options) => {
     if (describing) return next(e)
     describing = true
     try {
-      const t = currentThresholds(state.window ?? REF_WINDOW, state.limit)
-      await logLine($, { result: 'tool-describe', p: t.p })
+      const b = describeBasis()
+      const t = currentThresholds(b.window, b.limit)
+      state.describedBasis = basisKey(b.window, b.limit)
+      if (t.p !== lastDescribedP) {
+        lastDescribedP = t.p
+        await logLine($, { result: 'tool-describe', p: t.p })
+      }
       return { ...(await next(e)), description: S().description(state.cfg, t) }
     } finally {
       describing = false
@@ -2214,9 +2443,13 @@ export const register: Register = (on, options) => {
     }
     if (state.driftExpect !== undefined && !e.isAborted && !state.checkTurn && e.answer.trim() !== '') {
       const expected = state.driftExpect
-      state.driftExpect = undefined
-      const got = dominantLang(e.answer)
-      if (got !== undefined && got !== expected) await logLine($, { result: 'lang-drift', expected, got })
+      const nth = ++state.driftSeen
+      const got = dominantLang(stripQuoted(e.answer))
+      // At most one row per compaction.
+      if (got !== undefined && got !== expected) {
+        state.driftExpect = undefined
+        await logLine($, { result: 'lang-drift', expected, got, nth })
+      } else if (nth >= DRIFT_CHECK_ANSWERS) state.driftExpect = undefined
     }
     if (state.checkTurn) {
       state.checkTurn = false
@@ -2243,7 +2476,7 @@ export const register: Register = (on, options) => {
     }
     if (!e.isAborted && !state.exitAfter) {
       try {
-        await scheduleSelfCheck($)
+        await scheduleSelfCheck($, e.answer)
       } catch {
         // The self-check is best effort.
       }
@@ -2343,6 +2576,13 @@ export const register: Register = (on, options) => {
         // A node nudge is best effort; never break the call.
       }
     }
+    if (r.deny === undefined && state.langToolResults > 0 && isTextResult(r)) {
+      const line = langLine(state.lang, state.cfg.language)
+      if (line !== undefined) {
+        state.langToolResults--
+        r = { ...r, context: [...(r.context ?? []), S().langReinforce(line)] }
+      }
+    }
     if (r.deny === undefined && hasNotes() && isTextResult(r)) {
       const notes = takeNotes()
       if (notes.length > 0) r = { ...r, context: [...(r.context ?? []), ...notes] }
@@ -2352,7 +2592,21 @@ export const register: Register = (on, options) => {
 
   // Auto-compact and /compact shrink the context too; a pre-compaction step total would reopen the gate.
   on('session.compact', async ($, e, next) => {
-    const r = await next(e)
+    let ev = e
+    // 112 of 391 main compactions were idle or auto with no instructions, so nothing steered the summary. Typed `/compact <text>` stays.
+    if (e.agentId === undefined && e.trigger !== 'plugin') {
+      let injected: string | undefined
+      if ((e.instructions ?? '').trim() === '') {
+        try {
+          injected = await fallbackInstructions($)
+        } catch {
+          // Best effort: the compaction runs without them.
+        }
+      }
+      if (injected !== undefined) ev = { ...e, instructions: injected }
+      await logLine($, { result: 'external', trigger: e.trigger, injected: injected !== undefined })
+    }
+    const r = await next(ev)
     if (e.agentId === undefined && typeof r.skip !== 'string') {
       // Our own compaction is noted by runCompact, after the call returns.
       if (!state.compacting) await noteCompaction($).catch(() => {})
