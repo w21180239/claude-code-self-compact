@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.2 - 2026-12-04
+
+- Fixed: a user-confirmed compaction below the floor never ran. The executor re-checked the gate, found the context still below the floor and logged the request as `preempted` (auto-compact got there first). A confirmed request now counts as preempted only when the context has shrunk by at least 25k since the request.
+
 ## 0.10.1 - 2026-12-04
 
 - Fixed: a user-requested compaction below the floor reported "the user chose not to compact" when the confirmation dialog never got an answer. `$.ui.ask` rejects when the dialog is dismissed, when no one can be asked, or when another plugin's `AskUserQuestion` hook gets in the way; that path is now `denied:ask-failed` with the error in the log, and the denial tells Claude to suggest `/compact`. `denied:declined` stays for an actual answer, which the log row now carries.

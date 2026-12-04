@@ -1178,6 +1178,9 @@ export type Pending = {
   handoffPath: string
   sessionId: string
   requestedPct: number
+  /** Tokens at request; a user-confirmed request below the floor counts as preempted only when the context has since shrunk. */
+  requestedTokens?: number
+  confirmed?: boolean
   turnId?: string
   toolCallsSince: number
   nextValid: boolean
@@ -1565,6 +1568,8 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
     handoffPath: path,
     sessionId: sid,
     requestedPct: g.pct,
+    requestedTokens: usage.tokens,
+    confirmed: !g.ok,
     toolCallsSince: 0,
     nextValid: true,
     langSource: merged.source,
@@ -1799,8 +1804,13 @@ async function runCompact($: Dollar): Promise<void> {
     const started = await $.clock.now()
     const ctx = await usageOf($)
     const before = pctOf(ctx)
-    // Auto-compact got there first: the request is moot, but work still resumes.
-    if (ctx.tokens !== undefined && !gate(ctx, currentThresholds(ctx.window ?? REF_WINDOW, ctx.limit), state.cfg.language).ok) {
+    // Auto-compact got there first: the request is moot, but work still resumes. A confirmed request was below the floor from the start, so only a shrink says so.
+    const moot =
+      ctx.tokens !== undefined &&
+      (p.confirmed
+        ? p.requestedTokens !== undefined && ctx.tokens < p.requestedTokens - MIN_GAIN_K * 1_000
+        : !gate(ctx, currentThresholds(ctx.window ?? REF_WINDOW, ctx.limit), state.cfg.language).ok)
+    if (moot) {
       const sk = await skillOutcome($, p)
       await dropPending($, p, { result: 'preempted', beforePct: p.requestedPct, afterPct: before , skills: sk.log })
       state.compacting = false
