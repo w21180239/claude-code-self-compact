@@ -2279,7 +2279,7 @@ async function onNodeSignal($: Dollar, e: Record<string, unknown>, r: unknown): 
 // A main turn with at least this many tool calls did a block of work.
 export const WORK_TURN_MIN_CALLS = 2
 
-/** Whether the last non-empty paragraph of an answer, fenced code removed, asks the user something (`?` or `？`). */
+/** Whether the last non-empty paragraph of an answer, fenced code removed, asks the user something (`?` or a fullwidth question mark). */
 export function endsWithQuestion(answer: string): boolean {
   const paras = answer
     .replace(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/g, '')
