@@ -146,7 +146,7 @@ Set the options through the plugin settings (`userConfig` in `plugin.json`), for
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `language` | en | `en` or `zh`: language of the tool description, denials, toasts, nudges and continuation prompt; any other value falls back to `en` |
-| `floorPct` | 0 | extra floor as a percent of the window; the floor is the larger of this and the `floorCalls` size |
+| `floorPct` | 0 | extra floor as a percent of the auto-compact limit; the floor is the larger of this and the `floorCalls` size |
 | `floorCalls` | 20 | floor = the context where compacting pays back within this many later calls (see [cost model](#cost-model)); at least 2 |
 | `nodeCalls` | 10 | node tier: any clean node is allowed from the size that pays back within this many calls |
 | `workCalls` | 8 | work tier: the turn-end self-check treats a work block as a node from this payback size |

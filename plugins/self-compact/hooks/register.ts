@@ -41,7 +41,7 @@ export const DEFAULTS: Config = {
 // Empty session context, measured on the first main request when unavailable.
 export const DEFAULT_BASELINE = 65_000
 
-// window: the model's context window, the base of every shown percent (as in the status line and /context). limit: where the engine auto-compacts (autoCompactWindow), at most window.
+// window: the model's context window. limit: the compaction window (autoCompactWindow, breakdown.maxTokens), at most window; the base of every percent, as in /context and the status line.
 export type Usage = { tokens?: number; window?: number; limit?: number }
 
 // ---- UI strings ----
@@ -60,6 +60,7 @@ type Strings = {
   confirmYes: string
   confirmNo: string
   denyDeclined: string
+  denyAskFailed: (error: string) => string
   user_requested: string
   denyNoHome: string
   denyWriteFailed: (err: string) => string
@@ -163,6 +164,7 @@ export const STRINGS: Record<Lang, Strings> = {
     confirmYes: 'Compact now',
     confirmNo: 'Keep working',
     denyDeclined: 'The user chose not to compact below the threshold; keep working.',
+    denyAskFailed: (error) => `The confirmation dialog did not get an answer (${error}). Tell the user to type /compact to compact now.`,
     user_requested: 'true only when the user\'s latest message explicitly asked to compact. Below the floor the plugin then asks the user to confirm in a dialog instead of denying. Never set it on your own initiative.',
     denyNoHome: 'Cannot find the home directory, so the handoff cannot be written.',
     denyWriteFailed: err => `Writing the handoff failed: ${err}`,
@@ -308,6 +310,7 @@ After "Queued", end the turn now: one line, call no more tools.
     confirmYes: '现在压缩',
     confirmNo: '继续工作',
     denyDeclined: '用户选择不在门槛以下压缩，继续工作。',
+    denyAskFailed: (error) => `确认框没有拿到回答（${error}）。请告诉用户直接输入 /compact 压缩。`,
     user_requested: '仅当用户最新一条消息明确要求压缩时填 true。低于门槛时插件会弹选择题让用户确认，而不是直接拒绝。不要自己主动填。',
     denyNoHome: '找不到用户主目录，无法写入交接单。',
     denyWriteFailed: err => `交接单写入失败：${err}`,
@@ -458,8 +461,9 @@ export function parseSkipReason(answer: string | undefined): string | undefined 
 
 /** Context fill, 0-100 with one decimal; undefined before the first request. */
 export function pctOf(u: Usage): number | undefined {
-  if (u.tokens === undefined || !u.window) return undefined
-  return Math.round((u.tokens / u.window) * 1000) / 10
+  const base = u.limit || u.window
+  if (u.tokens === undefined || !base) return undefined
+  return Math.round((u.tokens / base) * 1000) / 10
 }
 
 /**
@@ -495,12 +499,14 @@ export function thresholds(p: number, window: number, cfg: Config, limit = windo
   const cost = cfg.compactCostK * 1_000
   const c = (n: number) => callsToTokens(n, p, cost)
   const minTier = p + MIN_GAIN_K * 1_000
-  const urgent = Math.min(cfg.urgentK * 1_000, 0.8 * Math.min(limit, window))
+  // Percents and floorPct are of the compaction window, where the engine compacts on its own.
+  const base = Math.min(limit, window)
+  const urgent = Math.min(cfg.urgentK * 1_000, 0.8 * base)
   const tier = (v: number) => Math.max(Math.min(v, urgent), minTier)
   return {
     p,
-    window,
-    floor: tier(Math.max(c(cfg.floorCalls), (cfg.floorPct / 100) * window)),
+    window: base,
+    floor: tier(Math.max(c(cfg.floorCalls), (cfg.floorPct / 100) * base)),
     node: tier(c(cfg.nodeCalls)),
     work: tier(c(cfg.workCalls)),
     urgent: tier(urgent),
@@ -531,7 +537,7 @@ export function gate(u: Usage, t: Thresholds, lang: Lang): GateResult {
     return { ok: false, reason: STRINGS[lang].gateNoUsage }
   }
   if (u.tokens < t.floor) {
-    const needPct = Math.round((t.floor / u.window) * 1000) / 10
+    const needPct = Math.round((t.floor / t.window) * 1000) / 10
     return {
       ok: false,
       pct,
@@ -1492,23 +1498,24 @@ async function sessionIntent($: Dollar, path: string, msgs: readonly { role: str
   }
 }
 
-/** Below the floor on a user-requested call: the user decides in a choice dialog. Dismissed or unanswerable counts as no. */
-async function confirmBelowFloor($: Dollar, usage: Usage, pct: number): Promise<boolean> {
-  const window = usage.window ?? REF_WINDOW
-  const floor = currentThresholds(window, usage.limit).floor
-  const needPct = Math.round((floor / window) * 1000) / 10
+type Confirm = { ok: true } | { ok: false; answer: string } | { ok: false; error: string }
+
+/** Below the floor on a user-requested call: the user decides in a choice dialog. A rejected ask (dismissed, no one to ask, a hook in the way) is kept apart from a "no", with its message. */
+async function confirmBelowFloor($: Dollar, usage: Usage, pct: number): Promise<Confirm> {
+  const th = currentThresholds(usage.window ?? REF_WINDOW, usage.limit)
+  const needPct = Math.round((th.floor / th.window) * 1000) / 10
   const t = S()
   try {
     const answer = await $.ui.ask(t.confirmBelow(pct, needPct), { options: [t.confirmYes, t.confirmNo], header: 'compact' })
-    return answer === t.confirmYes
-  } catch {
-    return false
+    return answer === t.confirmYes ? { ok: true } : { ok: false, answer: String(answer).slice(0, SKIP_REASON_CAP) }
+  } catch (err) {
+    return { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, SKIP_REASON_CAP) || 'rejected' }
   }
 }
 
 async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: boolean) {
-  const deny = async (reason: string, tag: string, node?: string, pct?: number) => {
-    await logLine($, { node, pct, result: `denied:${tag}`, reason })
+  const deny = async (reason: string, tag: string, node?: string, pct?: number, logged = reason) => {
+    await logLine($, { node, pct, result: `denied:${tag}`, reason: logged })
     return { deny: reason }
   }
   if (isSub) return deny(S().denySubagent, 'subagent')
@@ -1526,7 +1533,9 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   const g = gate(usage, currentThresholds(usage.window ?? REF_WINDOW, usage.limit), state.cfg.language)
   if (!g.ok) {
     if (g.pct === undefined || input.user_requested !== true) return deny(g.reason, 'gate', node, g.pct)
-    if (!(await confirmBelowFloor($, usage, g.pct))) return deny(S().denyDeclined, 'declined', node, g.pct)
+    const c = await confirmBelowFloor($, usage, g.pct)
+    if (!c.ok && 'error' in c) return deny(S().denyAskFailed(c.error), 'ask-failed', node, g.pct)
+    if (!c.ok) return deny(S().denyDeclined, 'declined', node, g.pct, `answer: ${c.answer}`)
     await logLine($, { node, pct: g.pct, result: 'gate:confirmed' })
   }
 
@@ -1673,7 +1682,7 @@ async function exitCompact($: Dollar): Promise<void> {
   }
   if (failure !== undefined) await logLine($, { result: 'exit:failed', reason: failure })
   else {
-    const after = tokensAfter !== undefined && state.window ? pctOf({ tokens: tokensAfter, window: state.window }) : pctOf((await $.session.usage()).context)
+    const after = tokensAfter !== undefined && state.window ? pctOf({ tokens: tokensAfter, window: state.window, limit: state.limit }) : pctOf({ ...(await $.session.usage()).context, limit: state.limit })
     await noteCompaction($)
     await logLine($, { result: 'exit:direct', beforePct: before, afterPct: after })
     $.ui.toast(S().toastDone(String(before ?? '?'), String(after ?? '?')))
@@ -1831,8 +1840,8 @@ async function runCompact($: Dollar): Promise<void> {
     // The usage reading can lag the compaction; the result's own count wins.
     const after =
       tokensAfter !== undefined && ctx.window
-        ? pctOf({ tokens: tokensAfter, window: ctx.window })
-        : pctOf((await $.session.usage()).context)
+        ? pctOf({ tokens: tokensAfter, window: ctx.window, limit: ctx.limit })
+        : pctOf({ ...(await $.session.usage()).context, limit: state.limit })
     const durationMs = (await $.clock.now()) - started
     await noteCompaction($)
     const sk = await skillOutcome($, p)
@@ -1861,8 +1870,8 @@ type StepUsage = { input_tokens: number; cache_read_input_tokens: number; cache_
 export const BASELINE_MAX_MESSAGES = 3
 
 /**
- * Context reading. Percent is of the model window (context.window), matching the status line;
- * an autoCompactWindow below it (breakdown.maxTokens) only lowers the urgent cap.
+ * Context reading. limit is the compaction window (breakdown.maxTokens), the base of every percent
+ * and tier, as in /context; window is the model's.
  */
 async function usageOf($: Dollar): Promise<Usage> {
   const { context } = await $.session.usage({ breakdown: 'summary' })
@@ -1921,14 +1930,14 @@ async function onMainStep($: Dollar, u: StepUsage, messageCount: number): Promis
     state.heavyNoted = true
     state.notes.push(S().heavyHarness(k(t.p)))
   }
-  const level = nudgeLevel(total, state.lastNudgedTokens, t, (state.cfg.nudgeStepPct / 100) * window)
+  const level = nudgeLevel(total, state.lastNudgedTokens, t, (state.cfg.nudgeStepPct / 100) * t.window)
   if (level === 'none') {
     // Back under the start line: something compacted, so count afresh.
     if (total < Math.max(t.node, t.floor)) state.lastNudgedTokens = undefined
     return
   }
   state.lastNudgedTokens = total
-  const pct = pctOf({ tokens: total, window }) ?? 0
+  const pct = pctOf({ tokens: total, window, limit }) ?? 0
   state.nudge = level === 'urgent' ? S().nudgeUrgent(pct) : S().nudgeSoft(pct)
 }
 

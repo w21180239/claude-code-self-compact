@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.10.1 - 2026-12-04
+
+- Fixed: a user-requested compaction below the floor reported "the user chose not to compact" when the confirmation dialog never got an answer. `$.ui.ask` rejects when the dialog is dismissed, when no one can be asked, or when another plugin's `AskUserQuestion` hook gets in the way; that path is now `denied:ask-failed` with the error in the log, and the denial tells Claude to suggest `/compact`. `denied:declined` stays for an actual answer, which the log row now carries.
+- Fixed: percents were of the model window (1M) while `/context` and the status line measure against the compaction window (`autoCompactWindow`, e.g. 400k), so 125k showed as 12.5% where the user saw 31%. Every percent, the nudge step and `floorPct` now use the compaction window. Tier sizes in tokens are unchanged.
+
 ## 0.10.0 - 2026-11-30
 
 - Added: a user-requested compaction can pass below the floor. `compact_now` takes an optional `user_requested` boolean, set only when the user's latest message asked to compact. Below the floor such a call opens a choice dialog (`$.ui.ask`: "Compact now" / "Keep working") instead of a denial; "Compact now" queues it as usual (log row `gate:confirmed`), anything else, a dismissed dialog included, denies it (`denied:declined`). Calls without the flag are gated as before.
