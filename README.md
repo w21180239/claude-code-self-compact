@@ -76,7 +76,7 @@ The plugin derives every threshold from P, the learned post-compact size (see th
 | node, then every 5% | nudge |
 | urgent (350k or 80% of the auto-compact limit) and up | nudge wording escalates: compact at the next safe step |
 
-Nudges ride on the next text tool result, or on the next prompt's context. They are silent while a request is queued or compacting, in subagents, in non-interactive sessions and when disabled.
+Nudges ride on the next text tool result, or on the next prompt's context. They run in interactive sessions and Orca structured chats and are silent while a request is queued or compacting, in subagents and when disabled.
 
 ### Nodes and anti-nodes
 
@@ -190,7 +190,7 @@ Nothing leaves your machine. The plugin makes no network calls and has no depend
 - Built for 1M-token windows. The post-compact ratio rule puts the floor at about 77% of a 200k window, so on small windows the tool is effectively closed and auto-compact does the work.
 - With a large post-compact size on a small window, tiers can exceed 80% of the window (every tier stays at least P + 25k so a compaction always frees something); the engine's auto-compaction may then fire first.
 - Main session only. Subagents are denied; keep them short and split them when they grow.
-- Interactive sessions only. `claude -p`, SDK and cron sessions are denied and get no nudges.
+- Available in interactive sessions and Orca structured chats. Ordinary `claude -p` and scheduled one-shots are denied and get no nudges. Orca chats use the same context thresholds and skip the interactive confirmation dialog below the floor.
 - No typing detection. Mods cannot see your draft or keystrokes, so the plugin runs only when no turn is active, waits 1.5 s after the turn ends, and the continuation prompt waits for idle. A compaction can still land while you are about to type.
 - `/goal`-style Stop hooks can hold a queued compaction until the next natural turn end unless `releaseStopHooks` is on (personal setups only).
 - Compaction uses the native summarizer and takes 30-55 seconds.

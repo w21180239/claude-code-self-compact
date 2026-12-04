@@ -164,7 +164,7 @@ export const STRINGS: Record<Lang, Strings> = {
     gateBelowCold: (pct, used, needPct, need) =>
       `Context is ${pct}% (${used}), below the cold-tier threshold ${needPct}% (${need}): even a cache-cold next request does not make compacting pay off, keep working.`,
     denySubagent: 'compact_now is only available to the main session, not to subagents.',
-    denyNonInteractive: 'Non-interactive sessions (-p / SDK / scheduled tasks) do not support compact_now.',
+    denyNonInteractive: 'compact_now requires an interactive session or an Orca structured chat.',
     denyDisabled: 'compact_now is disabled (enabled=false or DISABLE_COMPACT=1).',
     denyInvalid: missing => `The handoff has missing or invalid fields: ${missing}. Complete it and call again.`,
     denyAskedUser: 'The previous step asked the user a question; wait for the answer before considering compaction.',
@@ -318,7 +318,7 @@ After "Queued", end the turn now: one line, call no more tools.
     gateBelowCold: (pct, used, needPct, need) =>
       `当前上下文 ${pct}%（${used}），低于冷启动门槛 ${needPct}%（${need}）：即使下一次请求缓存已冷，现在压也不划算，继续工作。`,
     denySubagent: 'compact_now 只能由主会话调用，subagent 不可用。',
-    denyNonInteractive: '非交互会话（-p / SDK / 定时任务）不支持 compact_now。',
+    denyNonInteractive: '此非交互会话不支持 compact_now。请使用交互会话或 Orca 聊天。',
     denyDisabled: 'compact_now 已禁用（enabled=false 或 DISABLE_COMPACT=1）。',
     denyInvalid: missing => `handoff 缺少或无效的字段：${missing}。补全后重新调用。`,
     denyAskedUser: '上一步是向用户提问，等用户回答之后再考虑压缩。',
@@ -1270,6 +1270,8 @@ type PostCompact = { at: number; refs: Map<string, Set<string>>; inlined: Set<st
 type State = {
   cfg: Config
   interactive: boolean
+  orcaChat: boolean
+  sdkAttempt?: { instructions: string; result?: Awaited<ReturnType<Dollar['session']['compact']>> }
   pending?: Pending
   baseline?: number
   cwd?: string
@@ -1353,6 +1355,7 @@ export const state: State = {
   awaitingPSample: false,
   heavyNoted: false,
   interactive: false,
+  orcaChat: false,
   seq: 0,
   busy: false,
   compacting: false,
@@ -1654,7 +1657,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
     return { deny: reason }
   }
   if (isSub) return deny(S().denySubagent, 'subagent')
-  if (!state.interactive) return deny(S().denyNonInteractive, 'non-interactive')
+  if (!state.interactive && !state.orcaChat) return deny(S().denyNonInteractive, 'non-interactive')
   if (!state.cfg.enabled || (await $.env.get('DISABLE_COMPACT')) === '1') {
     return deny(S().denyDisabled, 'disabled')
   }
@@ -1668,7 +1671,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   const g = gate(usage, currentThresholds(usage.window ?? REF_WINDOW, usage.limit), state.cfg.language, cold ? 'cold' : state.exitAfter ? 'exit' : 'floor')
   if (!g.ok) {
     // A cold request never asks: an unattended session must not block on a dialog.
-    if (cold || g.pct === undefined || input.user_requested !== true) return deny(g.reason, 'gate', node, g.pct)
+    if (cold || g.pct === undefined || input.user_requested !== true || !state.interactive) return deny(g.reason, 'gate', node, g.pct)
     const c = await confirmBelowFloor($, usage, g.pct)
     if (!c.ok && 'error' in c) return deny(S().denyAskFailed(c.error), 'ask-failed', node, g.pct)
     if (!c.ok) return deny(S().denyDeclined, 'declined', node, g.pct, `answer: ${c.answer}`)
@@ -2020,7 +2023,9 @@ async function runCompact($: Dollar): Promise<void> {
     let failure: string | undefined
     let tokensAfter: number | undefined
     try {
-      const r = await $.session.compact({ instructions: p.instructions })
+      const r = state.orcaChat
+        ? await compactInSDK($, p.instructions)
+        : await $.session.compact({ instructions: p.instructions })
       if (typeof r.skip === 'string') failure = r.skip
       else tokensAfter = r.tokensAfter
     } catch (err) {
@@ -2069,6 +2074,18 @@ async function runCompact($: Dollar): Promise<void> {
     await logLine($, { node: p.h.node, pct: p.requestedPct, result: 'error', reason: errText(err) })
   } finally {
     state.compacting = false
+  }
+}
+
+async function compactInSDK($: Dollar, instructions: string) {
+  const attempt: NonNullable<State['sdkAttempt']> = { instructions: instructions.trim() }
+  state.sdkAttempt = attempt
+  try {
+    // Headless compaction runs as a slash-command turn. The command receipt has no compaction result.
+    await $.command.run({ command: 'compact', args: attempt.instructions })
+    return attempt.result ?? { skip: '/compact finished without a compaction result' }
+  } finally {
+    if (state.sdkAttempt === attempt) state.sdkAttempt = undefined
   }
 }
 
@@ -2208,7 +2225,7 @@ async function onMainStep($: Dollar, u: StepUsage, messageCount: number): Promis
   state.lastStepTokens = total
   if (state.baseline === undefined && messageCount <= BASELINE_MAX_MESSAGES) state.baseline = total
   if (state.awaitingPSample) await learnSample($, total)
-  if (!state.interactive || !state.cfg.enabled || (await $.env.get('DISABLE_COMPACT')) === '1') return
+  if ((!state.interactive && !state.orcaChat) || !state.cfg.enabled || (await $.env.get('DISABLE_COMPACT')) === '1') return
   if (state.pending !== undefined || state.compacting) return
   const { window, limit } = await usageOf($)
   if (!window) return
@@ -2241,6 +2258,7 @@ const hasNotes = (): boolean => state.notes.length > 0 || state.nudge !== undefi
 
 /** Everything tied to one conversation. Runs at session.start and at session.end: /clear, /resume and /branch fire no session.start. */
 function resetConversation(): void {
+  state.sdkAttempt = undefined
   state.pending = undefined
   state.baseline = undefined
   state.lastStepTokens = undefined
@@ -2332,7 +2350,7 @@ export const CHECK_STEP_PCT = 5
 
 /** Context state for the autonomous triggers; undefined while they must stay quiet. */
 async function triggerGate($: Dollar): Promise<{ pct: number; tokens: number; t: Thresholds } | undefined> {
-  if (!state.cfg.autoNodes || !state.cfg.enabled || !state.interactive) return undefined
+  if (!state.cfg.autoNodes || !state.cfg.enabled || (!state.interactive && !state.orcaChat)) return undefined
   if (state.pending !== undefined || state.compacting) return undefined
   if ((await $.env.get('DISABLE_COMPACT')) === '1') return undefined
   const u = await usageOf($)
@@ -2447,6 +2465,9 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     state.interactive = e.isInteractive
+    state.orcaChat = !e.isInteractive &&
+      (await $.env.get('ORCA_STRUCTURED_SESSION')) === '1' &&
+      Boolean(await $.env.get('ORCA_AGENT_SESSION_ID'))
     resetConversation()
     state.cwd = e.cwd
     state.profile = await loadProfile($)
@@ -2675,6 +2696,13 @@ export const register: Register = (on, options) => {
 
   // Auto-compact and /compact shrink the context too; a pre-compaction step total would reopen the gate.
   on('session.compact', async ($, e, next) => {
+    const attempt = state.sdkAttempt
+    if (attempt !== undefined && e.agentId === undefined && e.trigger === 'manual' &&
+        e.instructions?.trim() === attempt.instructions) {
+      const result = await next(e)
+      attempt.result = result
+      return result
+    }
     let ev = e
     // The engine's idle compaction fires ~54 min after the last answer, just before the 1h cache TTL, as `auto`. Below the cold tier the context after compaction is still ~P, so it costs more than it saves. Threshold auto-compact sits far above the cold tier (capped by urgent), so it is never skipped.
     if (e.agentId === undefined && e.trigger === 'auto' && state.cfg.idleColdGate) {
