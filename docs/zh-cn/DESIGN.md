@@ -159,7 +159,9 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 排队后又调了超过 3 次其他工具 | 交接单过期：丢弃，并告知 Claude 用最新状态重新调用。 |
 | `/goal` 这类 Stop hook 让本轮一直开着 | 插件让本轮结束以便执行排队的压缩；一次强制结束失败后停止强制，直到自然结束。 默认关闭该释放，因为 Team/Enterprise 登录和托管机器上 Claude Code 内置 guard（`cc-plugin-sec-default`）会跳过用户 mod 的 Stop hook；`releaseStopHooks` 仅在个人环境有效。 || 压缩被跳过或抛错 | 每 2 秒重试，最多 5 次，下一个主轮结束再试一次，仍失败则放弃，弹 toast，并在 Claude 的下一个工具结果或 prompt 里附上说明。 |
 | 压缩被跳过或抛错 | 每 2 秒重试，最多 5 次，下一个主轮结束再试一次，仍失败则放弃，弹 toast，并在 Claude 的下一个工具结果或 prompt 里附上说明。 |
-| subagent、`-p`、SDK、定时任务 | 拒绝，不提醒。 |
+| subagent、普通 `-p`、一次性定时任务 | 拒绝，不提醒。 |
+
+插件通过 `ORCA_STRUCTURED_SESSION=1` 和非空的 `ORCA_AGENT_SESSION_ID` 识别 Orca 聊天。聊天沿用相同的 token 门槛和队列，交互确认框仅在 TUI 可用。SDK 引擎在命令轮次内执行压缩，因此执行器使用 `$.command.run({ command: 'compact', args: instructions })`。插件以匹配的主会话 `session.compact` 结果确认压缩成功并读取 token 数，再用 `$.prompt.submit` 发送续接消息。只有命令回执时走原有的重试流程。
 
 `compact_now` 不等待压缩完成。引擎拒绝在轮次进行中调用 compact，所以 handler 只做门槛检查、落盘、排队、返回。
 
@@ -177,11 +179,11 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 ## 提醒
 
-主会话每一步读用量。用量越过提醒起点后，每再涨 `nudgeStepPct` 提醒一次：一行带当前占比的话，附在下一个文本工具结果上，若先来的是 prompt，则附在该 prompt 的上下文里。越过紧急档立即升级。有请求排队或正在压缩时、subagent 中、非交互会话中、插件关闭时都不提醒。漏掉提醒可以接受：紧急档以上仍有 auto-compact 兜底。
+主会话每一步读用量。用量越过提醒起点后，每再涨 `nudgeStepPct` 提醒一次：一行带当前占比的话，附在下一个文本工具结果上，若先来的是 prompt，则附在该 prompt 的上下文里。越过紧急档立即升级。交互会话和 Orca 聊天支持提醒。有请求排队或正在压缩时、subagent 中、插件关闭时都不提醒。漏掉提醒可以接受：紧急档以上仍有 auto-compact 兜底。
 
 ## 自主触发
 
-实测表明，只靠工具描述，压缩从不会被触发：Claude 做完两阶段任务的第一阶段就继续往下走了。用户的要求是再也不用提压缩，所以触发由插件负责，判断仍交给 Claude。三个触发点都受 `autoNodes` 控制，沿用同一道门槛，且在 subagent、非交互会话、请求排队或压缩中、插件关闭时都不触发。
+实测表明，只靠工具描述，压缩从不会被触发：Claude 做完两阶段任务的第一阶段就继续往下走了。用户的要求是再也不用提压缩，所以触发由插件负责，判断仍交给 Claude。三个触发点都受 `autoNodes` 控制，沿用同一道门槛。插件启用且没有排队或正在压缩的请求时，交互式主会话和 Orca 聊天才会触发。
 
 **节点信号。** `detectNode(tool, input, result)` 是纯函数，输入是主会话里一次已完成且无错误的工具调用。强信号：`git merge`、`git tag`、写入 `specs/` 或 `plans/` 下的 markdown、写入名为 `HANDOFF*`/`handoff*` 的文件、待办全部完成。弱信号：`git push`、PR/MR 创建、评审、评论、关闭或合并、`gh issue comment`/`close`、通过 `gog`、`agent-slack`、`slack`、`outlook` 对外发消息（`send`、`reply`、`post`）（自检对 60 次 push 拒绝了 45 次，58 次 PR 操作拒绝 42 次，40 次消息已发拒绝 33 次，所以它们要达到节点档才触发）、`git commit`、测试通过（`npm/pnpm/yarn/bun test`、`pytest`、`go test`、`cargo test`、`dotnet test`、`mvn`、`gradle`、`make test`/`check`）、新建 `.md`、后台 agent 启动、前台子代理返回。
 

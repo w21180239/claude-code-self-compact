@@ -483,6 +483,24 @@ testZh('tool: non-interactive denied', async ($, on) => {
   expect(w.handoffs()).toEqual([])
 })
 
+testZh('tool: a structured marker without an Orca session still denies headless calls', async ($, on) => {
+  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1' })
+  await start($, false)
+  expect((await call($, HANDOFF)).deny).toContain('非交互')
+  expect(w.handoffs()).toEqual([])
+})
+
+testZh('tool: a structured Orca session applies the floor', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 }, {
+    ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk',
+  })
+  w.ask.answer = '现在压缩'
+  await start($, false)
+  expect((await call($, HANDOFF, { user_requested: true })).deny).toContain('12%')
+  expect(w.ask.calls).toHaveLength(0)
+  expect(w.handoffs()).toEqual([])
+})
+
 testZh('tool: below floor denied with pct', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   await start($)
@@ -988,6 +1006,51 @@ testZh('executor: compacts after turn and submits continuation with next', async
   await turnComplete($, 't2')
   await w.clock.advance(10_000)
   expect(w.compactCalls.length).toBe(1)
+})
+
+testZh('executor: structured Orca compacts through the command before continuing', async ($, on) => {
+  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' })
+  const commands: string[] = []
+  on('command.run', async (_, e) => {
+    commands.push(e.command)
+    expect(w.submits).toHaveLength(0)
+    await $.session.compact({ trigger: 'manual', instructions: e.args, messages: COMPACT_MSGS } as never)
+    return {}
+  })
+  await start($, false)
+  await turnStart($, 't1')
+  expect((await call($, HANDOFF)).result).toContain('20%')
+  await w.clock.advance(1_500)
+  expect(commands).toEqual([])
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  expect(commands).toEqual(['compact'])
+  expect(w.compactCalls[0]).toContain('不要 push')
+  expect(w.compactCalls[0]).toContain('handoff-1.md')
+  expect(w.submits).toHaveLength(1)
+  expect(w.submits[0]?.text).toContain('下一步：实现 Task 1')
+  expect(w.submits[0]?.text).toContain('20% → 8%')
+  expect(w.log().at(-1)?.result).toBe('done')
+})
+
+testZh('executor: a structured Orca command without a compaction result retries', async ($, on) => {
+  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' })
+  let commands = 0
+  on('command.run', () => {
+    commands++
+    return {}
+  })
+  await start($, false)
+  await turnStart($, 't1')
+  await call($, HANDOFF)
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  expect(commands).toBe(1)
+  expect(w.submits).toEqual([])
+  expect(w.log().some(row => row.result === 'done')).toBe(false)
+  await w.clock.advance(2_000)
+  expect(commands).toBe(2)
+  expect(w.submits).toEqual([])
 })
 
 testZh('executor: not during a running turn', async ($, on) => {

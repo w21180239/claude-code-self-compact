@@ -174,7 +174,9 @@ After a compaction the engine re-injects the full body of every invoked skill it
 | More than 3 other tool calls after queueing | The handoff is stale: dropped, and Claude is told to call again with current state. |
 | A blocking Stop hook such as `/goal` keeps the turn open | The plugin ends the turn so the queued compaction can run. After one failed forced end it stops forcing until a natural turn end. Releasing is off by default because Claude Code's built-in guard (`cc-plugin-sec-default`) skips user mods' Stop hooks on Team/Enterprise logins and managed machines; `releaseStopHooks` helps only on personal setups. |
 | The compact call is skipped or throws | Retry every 2 s up to 5 times, once more at the next main turn end, then give up with a toast and a note delivered to Claude on its next tool result or prompt. |
-| Subagent, `-p`, SDK or cron session | Denied, no nudges. |
+| Subagent, ordinary `-p`, or scheduled one-shot | Denied, no nudges. |
+
+Orca structured chats are identified by `ORCA_STRUCTURED_SESSION=1` and a nonempty `ORCA_AGENT_SESSION_ID`. They use the same token gate and queue, with interactive confirmation available only in the TUI. The SDK engine runs compaction inside a command turn, so the executor uses `$.command.run({ command: 'compact', args: instructions })`. The matching main-session `session.compact` result supplies the token count and confirms success before `$.prompt.submit` sends the continuation. A command receipt alone takes the existing retry path.
 
 `compact_now` does not await the compaction. Calling compact from inside a running turn is refused by the engine, so the handler only checks the gate, writes the file, queues, and returns.
 
@@ -192,11 +194,11 @@ Post-compact context is carried by the continuation prompt (standing orders and 
 
 ## Nudges
 
-Each main-session step reads usage. Once usage passes the nudge start (`max(node, floor)`), and then after every further `nudgeStepPct`, one line with the current percentage is attached to the next text tool result, or to the next prompt's context if no text result comes first. Crossing the urgent size escalates immediately. Nudges stay silent while a request is queued or compacting, inside subagents, in non-interactive sessions and when the plugin is disabled. A missed nudge is acceptable: auto-compact is still the backstop above the urgent size.
+Each main-session step reads usage. Once usage passes the nudge start (`max(node, floor)`), and then after every further `nudgeStepPct`, one line with the current percentage is attached to the next text tool result, or to the next prompt's context if no text result comes first. Crossing the urgent size escalates immediately. Nudges run in interactive sessions and Orca structured chats, and stay silent while a request is queued or compacting, inside subagents and when the plugin is disabled. A missed nudge is acceptable: auto-compact is still the backstop above the urgent size.
 
 ## Autonomous triggers
 
-A live test showed that the tool description alone never triggers a compaction: Claude finished phase one of a two-phase task and carried on. The user's requirement is that they never mention compaction, so the plugin supplies the trigger and Claude keeps the judgment. All three triggers sit behind `autoNodes`, share the normal gate, and never fire in subagents, non-interactive sessions, while a request is queued or compacting, or when the plugin is disabled.
+A live test showed that the tool description alone never triggers a compaction: Claude finished phase one of a two-phase task and carried on. The user's requirement is that they never mention compaction, so the plugin supplies the trigger and Claude keeps the judgment. All three triggers sit behind `autoNodes`, share the normal gate, and require an interactive main session or Orca structured chat with the plugin enabled and no queued or running compaction.
 
 **Node signals.** `detectNode(tool, input, result)` is a pure function over a finished main-session, non-error tool call. Strong: `git merge`, `git tag`, a write to a `specs/` or `plans/` markdown file or to a file named `HANDOFF*`/`handoff*`, a todo list whose items are all completed. Weak: `git push`, PR/MR create, review, comment, close or merge, `gh issue comment`/`close`, an outbound message through `gog`, `agent-slack`, `slack` or `outlook` (`send`, `reply`, `post`) (the self-check declined 45 of 60 pushes, 42 of 58 PR actions and 33 of 40 sent messages, so they need the node tier), `git commit`, a passing test command (`npm/pnpm/yarn/bun test`, `pytest`, `go test`, `cargo test`, `dotnet test`, `mvn`, `gradle`, `make test`/`check`), a new `.md` file, a background agent launch, a foreground subagent returning.
 

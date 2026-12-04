@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.0 - 2026-12-05
+
+- Added: `compact_now` in Orca structured chats uses Claude Code's native `/compact` command with the handoff instructions, then submits the continuation after the engine reports successful compaction. The same context thresholds apply, and below-floor calls in chat are denied without a confirmation dialog. Ordinary print and scheduled one-shot sessions remain ineligible.
+
 ## 0.12.0 - 2026-12-04
 
 - Added: an idle-compaction gate. The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier the context after compaction is still about P, so it costs more than it saves. A main-session `auto` compaction below the cold tier is now skipped (`{ skip }`), and the `external` log row carries `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier, so it is never skipped; `manual`, `precompute`, `plugin` and subagent compactions pass, and a context size that cannot be read does not skip.
