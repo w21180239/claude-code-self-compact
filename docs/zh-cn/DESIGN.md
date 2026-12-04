@@ -49,9 +49,9 @@ Claude 判断到了节点
 - floor = `max(C(floorCalls), floorPct x window)`，默认 `floorCalls` 20、`floorPct` 0
 - node = `C(nodeCalls)`，`nodeCalls` 10
 - work = `C(workCalls)`，`workCalls` 8
-- urgent = `min(urgentK x 1k, 0.8 x limit)`，`urgentK` 350；limit 是引擎的自动压缩点（`autoCompactWindow`，未设则为窗口）。显示的百分比都按模型窗口算，与状态栏一致
+- urgent = `min(urgentK x 1k, 0.8 x limit)`，`urgentK` 350；limit 是引擎的自动压缩点（`autoCompactWindow`，未设则为窗口）。显示的百分比都按 limit 算，与 /context 和状态栏一致；floorPct 也按 limit 算
 
-floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档收拢，工具仍能打开。截顶之后每一档再抬到至少 `P + 25k`（`MIN_GAIN_K`），保证一次压缩至少释放 25k，压完不会立刻再触发某一档。低于下限拒绝，除非调用带 `user_requested: true`（用户自己要求压缩）：这时用 `$.ui.ask` 弹二选一，只有「现在压缩」放行（日志 `gate:confirmed`；选「继续工作」或关掉弹窗记 `denied:declined`）；下限到节点档只放行大阶段交接；节点档起任何干净节点都可压；紧急档起提醒要求在下一个安全步骤压。
+floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档收拢，工具仍能打开。截顶之后每一档再抬到至少 `P + 25k`（`MIN_GAIN_K`），保证一次压缩至少释放 25k，压完不会立刻再触发某一档。低于下限拒绝，除非调用带 `user_requested: true`（用户自己要求压缩）：这时用 `$.ui.ask` 弹二选一，只有「现在压缩」放行（日志 `gate:confirmed`；其他回答记 `denied:declined` 并记下回答；ask 被拒（弹窗被关、无人可问、被其他 hook 拦下）记 `denied:ask-failed` 并记下错误，同时让模型建议用户输入 `/compact`）；下限到节点档只放行大阶段交接；节点档起任何干净节点都可压；紧急档起提醒要求在下一个安全步骤压。
 
 `tokens` 取引擎对本会话上下文的读数（`$.session.usage()`），即最新一条 assistant 消息上的 usage。Anthropic API 在流开头的 `message_start` 事件里就给出输入 token 数；部分 Anthropic 兼容网关在那里给 0，真实数字只放在结尾的 `message_delta` 里，经 OpenCode Go 接入的 DeepSeek 就是如此。引擎收到 `message_delta` 时会把修正后的 usage 写回，所以 transcript 和之后的轮次都正确；但响应仍在流式输出时发起的工具调用读到的是全 0 的快照，引擎因此不给 tokens。这时门槛退回用最近一次主轮请求的 usage 总量，插件本来就在每个 `turn.step` 读这份数据。这个总量比实时上下文落后一次请求（它的输出和工具结果），所以兜底只会偏向拒绝。usage 全为 0 的 step 不更新兜底值。主会话的任何压缩（插件自己的、auto-compact、`/compact`）都会把兜底值换成压缩结果报告的大小，没有报告就清空；会话边界也会清空，避免压缩前的旧尺寸混过门槛。
 

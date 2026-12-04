@@ -490,13 +490,26 @@ testZh('tool: below floor, user-requested but declined, denies', async ($, on) =
   expect(w.log().at(-1)?.result).toBe('denied:declined')
 })
 
-testZh('tool: below floor, dismissed dialog denies', async ($, on) => {
+testZh('tool: below floor, a rejected dialog is ask-failed with its error, not a decline', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   w.ask.answer = null
   await start($)
   const r = await call($, { ...HANDOFF, user_requested: true })
-  expect(r.deny).toContain('用户选择不')
+  expect(r.deny).toContain('/compact')
+  expect(r.deny).not.toContain('用户选择不')
   expect(w.handoffs()).toEqual([])
+  const last = w.log().at(-1)
+  expect(last?.result).toBe('denied:ask-failed')
+  expect(last?.reason).toMatch(/确认框没有拿到回答（.+）/)
+})
+
+testZh('tool: below floor, a decline logs the answer it got', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '改天再说'
+  await start($)
+  const r = await call($, { ...HANDOFF, user_requested: true })
+  expect(r.deny).toContain('用户选择不')
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:declined', reason: 'answer: 改天再说' })
 })
 
 testZh('tool: below floor without user_requested never asks', async ($, on) => {
@@ -1968,17 +1981,25 @@ test('tool description: shows absolute tiers for the current P', async ($, on) =
   expect(d).toContain('350k (35%)')
 })
 
-test('tool description: urgent caps at the auto-compact limit, percent of the model window', async ($, on) => {
+test('tool description: urgent caps at the auto-compact limit, percent of that limit', async ($, on) => {
   const w = engine(on, { window: 1_000_000, breakdown: { maxTokens: 200_000 } } as never)
   withProject(w, 87_000)
   await start($)
   await modelStep($, w, 65_000)
-  expect((await describeTool($)).description).toContain('160k (16%)')
+  expect((await describeTool($)).description).toContain('160k (80%)')
 })
 
-test('queue: percent matches the status line when autoCompactWindow is below the model window', async ($, on) => {
+test('queue: percent is of autoCompactWindow, as /context shows it, when below the model window', async ($, on) => {
   const w = await queued($, on, { tokens: 257_000, window: 1_000_000, breakdown: { maxTokens: 500_000 } } as never)
-  expect(w.log().find(l => l.result === 'queued')).toMatchObject({ pct: 25.7 })
+  expect(w.log().find(l => l.result === 'queued')).toMatchObject({ pct: 51.4 })
+})
+
+testZh('tool: below floor on a 400k compaction window, percents are of 400k', async ($, on) => {
+  const w = engine(on, { tokens: 125_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
+  await start($)
+  const r = await call($, HANDOFF)
+  expect(r.deny).toContain('31.3%')
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 31.3 })
 })
 
 test('configFrom: deprecated keys logged once at start', { options: { minSavingK: 40, urgentPct: 30 } }, async ($, on) => {
