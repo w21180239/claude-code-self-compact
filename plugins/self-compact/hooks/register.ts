@@ -765,6 +765,15 @@ export type ChatLang = 'zh' | 'en'
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g
 export const CJK_RATIO = 0.3
 
+/** Text the author quoted rather than wrote: fenced code (an unclosed fence runs to the end), blockquote lines, inline code spans and URLs. 46% of drift rows were Chinese prose around a quoted English draft or code. */
+export function stripQuoted(text: string): string {
+  return text
+    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1[`~]*|$)/g, ' ')
+    .replace(/^[ \t]*>.*$/gm, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/https?:\/\/\S+/g, ' ')
+}
+
 /** 'zh' when CJK characters are at least CJK_RATIO of the non-space characters, else 'en'; undefined for empty text. */
 export function dominantLang(text: string): ChatLang | undefined {
   const chars = text.replace(/\s/g, '')
@@ -1298,8 +1307,11 @@ type State = {
   lastHandoff?: Handoff
   // Real user turns still owed the rule line after a compaction.
   langTurns: number
-  // Chat language class the first assistant reply after a compaction is checked against.
+  // Chat language class the first DRIFT_CHECK_ANSWERS assistant answers after a compaction are checked against, and how many were seen.
   driftExpect?: ChatLang
+  driftSeen: number
+  // Text tool results still owed the rule line after a compaction.
+  langToolResults: number
   // Skills loaded this session by name, the main-request counter, and the last compaction's snapshot for ref-miss learning.
   skills: Map<string, SkillUse>
   reqs: number
@@ -1339,6 +1351,8 @@ export const state: State = {
   awaitingExit: false,
   exitTurn: false,
   langTurns: 0,
+  driftSeen: 0,
+  langToolResults: 0,
   skills: new Map(),
   reqs: 0,
   roots: new Map(),
@@ -1698,6 +1712,9 @@ async function dropPending($: Dollar, p: Pending, line: Omit<LogLine, 'node' | '
 
 // Real user turns after a compaction that get the language rule line appended.
 export const LANG_REINFORCE_TURNS = 3
+// Real drift shows a few minutes in (English narration over English tool output), not in the first answer; the rule line also rides the first text tool results.
+export const LANG_REINFORCE_RESULTS = 3
+export const DRIFT_CHECK_ANSWERS = 3
 
 function sendContinuation($: Dollar, p: Pending, beforePct: number, afterPct: number | undefined, skills?: string): void {
   const text = continuationText(
@@ -1716,7 +1733,9 @@ function sendContinuation($: Dollar, p: Pending, beforePct: number, afterPct: nu
     state.cfg.language,
   )
   state.langTurns = hasLang(p.h.language) ? LANG_REINFORCE_TURNS : 0
+  state.langToolResults = hasLang(p.h.language) ? LANG_REINFORCE_RESULTS : 0
   state.driftExpect = p.h.language !== undefined ? chatClass(p.h.language.chat) : undefined
+  state.driftSeen = 0
   // Not awaited: submit resolves only once the next turn starts.
   void Promise.resolve($.prompt.submit({ text })).catch(() => {})
 }
@@ -2078,6 +2097,8 @@ function resetConversation(): void {
   state.lastHandoff = undefined
   state.langTurns = 0
   state.driftExpect = undefined
+  state.driftSeen = 0
+  state.langToolResults = 0
   state.skills.clear()
   state.roots.clear()
   state.reqs = 0
@@ -2318,9 +2339,13 @@ export const register: Register = (on, options) => {
     }
     if (state.driftExpect !== undefined && !e.isAborted && !state.checkTurn && e.answer.trim() !== '') {
       const expected = state.driftExpect
-      state.driftExpect = undefined
-      const got = dominantLang(e.answer)
-      if (got !== undefined && got !== expected) await logLine($, { result: 'lang-drift', expected, got })
+      const nth = ++state.driftSeen
+      const got = dominantLang(stripQuoted(e.answer))
+      // At most one row per compaction.
+      if (got !== undefined && got !== expected) {
+        state.driftExpect = undefined
+        await logLine($, { result: 'lang-drift', expected, got, nth })
+      } else if (nth >= DRIFT_CHECK_ANSWERS) state.driftExpect = undefined
     }
     if (state.checkTurn) {
       state.checkTurn = false
@@ -2445,6 +2470,13 @@ export const register: Register = (on, options) => {
         }
       } catch {
         // A node nudge is best effort; never break the call.
+      }
+    }
+    if (r.deny === undefined && state.langToolResults > 0 && isTextResult(r)) {
+      const line = langLine(state.lang, state.cfg.language)
+      if (line !== undefined) {
+        state.langToolResults--
+        r = { ...r, context: [...(r.context ?? []), S().langReinforce(line)] }
       }
     }
     if (r.deny === undefined && hasNotes() && isTextResult(r)) {

@@ -31,6 +31,7 @@ import {
   tierSkills,
   renderSkillSection,
   endsWithQuestion,
+  stripQuoted,
 } from '../hooks/register'
 import type { Handoff, PEst, SkillUse } from '../hooks/register'
 
@@ -1241,7 +1242,7 @@ testZh('nudge: a stale pre-queue nudge is not delivered after the compaction', a
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
-  expect(await ctxOf($)).toBe('')
+  expect(await ctxOf($)).not.toContain('compact_now')
 })
 
 testZh('log: concurrent writers keep every line', async ($, on) => {
@@ -2577,6 +2578,7 @@ test('language: lang-drift is logged once when the first reply after compaction 
   await turnStart($, 't3')
   await turnComplete($, 't3', false, 'Continuing with the next step now.')
   expect(drifts().length).toBe(1)
+  expect(drifts()[0]).toMatchObject({ expected: 'zh', got: 'en', nth: 1 })
   await turnStart($, 't4')
   await turnComplete($, 't4', false, 'Another English reply.')
   expect(drifts().length).toBe(1)
@@ -2587,8 +2589,55 @@ test('language: no lang-drift when the first reply matches the chat language', a
   await turnStart($, 't2')
   await turnComplete($, 't2', false, '好的，继续做下一步。')
   await turnStart($, 't3')
-  await turnComplete($, 't3', false, 'English later.')
+  await turnComplete($, 't3', false, '继续，下一步是测试。')
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, '测试通过，准备收尾。')
+  // Three answers matched: the check is over.
+  await turnStart($, 't5')
+  await turnComplete($, 't5', false, 'English much later.')
   expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
+})
+
+test('language: drift in the second or third answer is logged once, with its index', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  const drifts = () => w.log().filter(l => l.result === 'lang-drift')
+  await turnStart($, 't2')
+  await turnComplete($, 't2', false, '好的，继续做下一步。')
+  await turnStart($, 't3')
+  await turnComplete($, 't3', false, 'Reading the tool output: the build passed and the tests ran.')
+  expect(drifts().length).toBe(1)
+  expect(drifts()[0]).toMatchObject({ nth: 2 })
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, 'Still English.')
+  expect(drifts().length).toBe(1)
+})
+
+test('stripQuoted: fenced code, inline code, blockquotes and URLs are removed', () => {
+  expect(stripQuoted('中文\n```\nenglish words here\n```\n结束').replace(/\s/g, '')).toBe('中文结束')
+  expect(stripQuoted('中文\n~~~sh\nunclosed english').replace(/\s/g, '')).toBe('中文')
+  expect(stripQuoted('看 `someIdentifierName` 这里').replace(/\s/g, '')).toBe('看这里')
+  expect(stripQuoted('草稿如下\n> Hello team, here is the draft\n> second line\n请确认').replace(/\s/g, '')).toBe('草稿如下请确认')
+  expect(stripQuoted('见 https://example.com/a/b?c=d 说明').replace(/\s/g, '')).toBe('见说明')
+  expect(stripQuoted('plain English')).toBe('plain English')
+})
+
+test('language: Chinese around a quoted English draft is no drift', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  await turnStart($, 't2')
+  const draft = '草稿在这里，请看：\n\n> Hi team, the release is ready and we plan to ship it on Friday afternoon.\n\n```\nWe will ship the release on Friday afternoon after the final review.\n```\n\n确认后我再发。'
+  await turnComplete($, 't2', false, draft)
+  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
+  await turnStart($, 't3')
+  await turnComplete($, 't3', false, 'Now plain English narration.')
+  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(1)
+})
+
+test('language: the rule line rides the first 3 text tool results after a compaction', async ($, on) => {
+  const w = await compacted($, on, LANG_ZH)
+  await turnStart($, 't2')
+  expect(w.log().length).toBeGreaterThan(0)
+  for (let i = 0; i < 3; i++) expect(await ctxOf($)).toContain('Language rules still apply: Chat: 中文，可夹英文术语')
+  expect(await ctxOf($)).not.toContain('Language rules still apply')
 })
 
 test('language: an English chat with an English reply is no drift; a Chinese reply is', async ($, on) => {
