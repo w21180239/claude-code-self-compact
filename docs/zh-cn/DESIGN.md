@@ -119,6 +119,8 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 指令上限 8,000 字符。截断顺序：`done`，再是最早的用户消息，再是 `drop`、`lessons`、最初的需求、`decisions`、`artifacts`（从末尾）。`standing_orders`、`pending`、`next`、语言约定和热 skill 那一句永不截。
 
+**插件未发起的压缩。** 三周日志里 391 次主会话压缩中有 112 次是空闲或自动触发且不带指令，summarizer 没有交接单可循。对触发方不是 `plugin`（auto、manual、`precompute`）且 `instructions` 为空的主会话 `session.compact`，插件补一份兜底指令：通用前言（并非在节点上发起；用户指令逐字保留；列出未完成事项、后台任务和未回答的问题；路径、命令、报错和 ID 原样照抄；以「下一步」收尾）、语言约定、热 skill 行、已保存的最初需求，以及本会话此前排过交接单时该交接单的 `standing_orders` 和 `pending` 原文。同样受 8,000 字符上限约束（先去掉最初需求，再从末尾裁 `pending`）。`/compact` 后手敲的文字不会被替换，subagent 的压缩原样放行。每次这类压缩都记一行 `external`，带 `trigger` 和是否 `injected`。
+
 ## 语言约定
 
 用户用一种语言聊天，却要求代码、commit、PR、spec 和对外文字用别的语言，压缩时这个划分会丢：摘要用英文写，规则只是众多条目里的一条。所以 `compact_now` 有 `language` 字段，`{ chat, outputs[] }`：schema 里必填，校验时可选（格式不对按缺失处理，缺失永不阻止压缩）。
@@ -193,7 +195,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 超过约 2 MB 时，`log.jsonl` 会移到 `log.1.jsonl`，另起新文件；读不出来的日志原样保留，不会被覆盖。
 
-`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
+`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`）、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
 
 ## 语言
 

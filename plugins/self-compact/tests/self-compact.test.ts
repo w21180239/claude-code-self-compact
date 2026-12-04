@@ -11,6 +11,8 @@ import {
   deprecatedKeys,
   thresholds,
   buildInstructions,
+  buildFallbackInstructions,
+  INSTRUCTIONS_CAP,
   continuationText,
   configFrom,
   gate,
@@ -568,6 +570,101 @@ testZh('tool: a compaction the plugin did not run replaces the last step total',
   w.usage.tokens = undefined
   const r = await call($, HANDOFF)
   expect(r.deny).toContain('8%')
+})
+
+test('buildFallbackInstructions: preamble, language, skills, request and the previous handoff', () => {
+  const en = buildFallbackInstructions('en', {
+    language: { chat: 'Chinese', outputs: [] },
+    hotSkills: ['alpha', 'beta'],
+    intent: 'ship the retro',
+    prev: { standing_orders: ['no push'], pending: ['agent A reports back'] },
+  })
+  expect(en).toContain('not requested at a task node')
+  expect(en).toContain('Next step')
+  expect(en).toContain('Chinese')
+  expect(en).toContain('alpha, beta')
+  expect(en).toContain('ship the retro')
+  expect(en).toContain('- no push')
+  expect(en).toContain('- agent A reports back')
+  const zh = buildFallbackInstructions('zh', { prev: { standing_orders: ['不要 push'], pending: [] } })
+  expect(zh).toContain('不是在任务节点上发起的')
+  expect(zh).toContain('- 不要 push')
+  expect(zh).not.toContain('待处理')
+  // Bare: preamble only.
+  expect(buildFallbackInstructions('en', {})).toBe(STRINGS.en.genericPreamble)
+})
+
+test('buildFallbackInstructions: stays within INSTRUCTIONS_CAP, the request goes first, then pending items', () => {
+  const big = 'x'.repeat(INSTRUCTIONS_CAP)
+  const prev = { standing_orders: ['keep me'], pending: ['p1', 'p2'] }
+  const noIntent = buildFallbackInstructions('en', { intent: big, prev })
+  expect(noIntent.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(noIntent).not.toContain('xxxx')
+  expect(noIntent).toContain('- p2')
+  const manyPending = { standing_orders: ['keep me'], pending: Array.from({ length: 400 }, (_, i) => `pending item ${i}`) }
+  const trimmed = buildFallbackInstructions('en', { prev: manyPending })
+  expect(trimmed.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(trimmed).toContain('- keep me')
+  expect(trimmed).toContain('pending item 0')
+  expect(trimmed).not.toContain('pending item 399')
+})
+
+const COMPACT_MSGS = [{ role: 'user', text: 'x', toolUses: [] }]
+
+testZh('session.compact: an idle or auto compaction with no instructions gets the fallback', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 })
+  await start($)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toContain('不是在任务节点上发起的')
+  expect(w.compactCalls[0]).toContain('下一步')
+  // A manual /compact with no text is covered too, and so is a precompute.
+  await $.session.compact({ trigger: 'manual', instructions: '  ', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[1]).toContain('不是在任务节点上发起的')
+  await $.session.compact({ trigger: 'precompute', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[2]).toContain('不是在任务节点上发起的')
+  expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([
+    ['auto', true],
+    ['manual', true],
+    ['precompute', true],
+  ])
+})
+
+testZh('session.compact: the fallback carries the request and the previous handoff of this session', async ($, on) => {
+  const w = await queued($, on)
+  await w.clock.advance(1_500)
+  expect(w.compactCalls.length).toBe(1)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  const t = w.compactCalls[1]
+  expect(t).toContain('不是在任务节点上发起的')
+  expect(t).toContain('请继续做 Task 3')
+  expect(t).toContain('- 不要 push')
+  expect(t).toContain('- 代码注释只用英文')
+  expect(t).toContain('- 后台 agent A：完成后通知')
+  expect(t.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+})
+
+testZh('session.compact: typed instructions, plugin compactions and subagents are left alone', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 })
+  await start($)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ trigger: 'manual', instructions: 'keep the API notes', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[0]).toBe('keep the API notes')
+  await $.session.compact({ trigger: 'plugin', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[1]).toBe('')
+  await $.session.compact({ trigger: 'auto', agentId: 'sub1', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls[2]).toBe('')
+  // Only the main-session compactions the plugin did not start get an `external` row, injected or not.
+  expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([['manual', false]])
+})
+
+test('session.compact: with no data root the fallback still runs, without the request', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 }, { HOME: '' })
+  await start($)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
 })
 
 testZh('tool: a compaction without a reported size leaves no stale reading', async ($, on) => {

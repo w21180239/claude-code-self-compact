@@ -134,6 +134,8 @@ The original request is the first real user message, capped at 1,500 characters 
 
 Instructions are capped at 8,000 characters. Trimming order: `done`, then the oldest user messages, then `drop`, `lessons`, the original request, `decisions` and `artifacts` (from the end). `standing_orders`, `pending`, `next`, the language rules and the hot-skill line are never trimmed.
 
+**Compactions the plugin did not start.** In three weeks of logs 112 of 391 main-session compactions were idle or automatic and carried no instructions, so the summarizer had no handoff to follow. For a main-session `session.compact` whose trigger is not `plugin` (auto, manual, `precompute`) and whose `instructions` are empty, the plugin supplies fallback instructions: a generic preamble (not requested at a node; keep user instructions verbatim; list open items, background tasks and unanswered questions; copy paths, commands, errors and IDs exactly; end with "Next step"), the language rules, the hot-skill line, the saved original request, and, when this session queued a handoff before, that handoff's `standing_orders` and `pending` verbatim. The same 8,000-character cap applies (the request goes first, then the tail of `pending`). Text typed after `/compact` is never replaced, and subagent compactions pass through. Every such compaction logs `external` with its `trigger` and whether instructions were `injected`.
+
 ## Language rules
 
 A user who chats in one language and wants code, commits, PRs, specs and outgoing text in others loses that split at compaction: the summary is written in English and the rule is one bullet among many. `compact_now` therefore takes a `language` field, `{ chat, outputs[] }`, required in the schema and optional in validation (a malformed value counts as absent, a missing one never blocks).
@@ -208,7 +210,7 @@ Every successful compaction ends with the continuation prompt, whether it was re
 
 Past about 2 MB, `log.jsonl` is moved to `log.1.jsonl` and a new file starts. A log that cannot be read is left untouched rather than overwritten.
 
-`log.jsonl` has one JSON line per request: `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe` (only when P changes), `self-check`, `self-check:compacted`, `self-check:declined`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason` (on `self-check:declined`, the model's skip reason, at most 200 characters), optional `pSample` and `p`, `langSource` (`queued`, `done`), `expected` and `got` (`lang-drift`), `beforePct`, `afterPct` and `durationMs`.
+`log.jsonl` has one JSON line per request: `ts`, `session`, `node`, `pct` (usage at request), `result` (`queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `p-sample`, `deprecated`, `tool-describe` (only when P changes), `external` (a compaction the plugin did not start; carries `trigger` and `injected`), `self-check`, `self-check:compacted`, `self-check:declined`, `lang-drift`, `skill-ref-miss`, `skill-ref-reread`), an optional `reason` (on `self-check:declined`, the model's skip reason, at most 200 characters), optional `pSample` and `p`, `langSource` (`queued`, `done`), `expected` and `got` (`lang-drift`), `beforePct`, `afterPct` and `durationMs`.
 
 ## Language
 

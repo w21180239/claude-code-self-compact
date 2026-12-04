@@ -85,6 +85,8 @@ type Strings = {
   topicSwitch: (pct: number) => string
   stopReason: string
   preamble: string
+  genericPreamble: string
+  prevHandoff: string
   tail: (path: string) => string
   none: string
   hTitle: (node: string) => string
@@ -234,6 +236,11 @@ export const STRINGS: Record<Lang, Strings> = {
       'keep "Standing orders" verbatim, never paraphrase; list every "Pending" item with how it reports back; end the summary with "Next step". ' +
       'Copy exactly, never paraphrase: file paths with line numbers, function signatures and load-bearing code lines, error strings, numbers and IDs, the original request and how the goal changed since. ' +
       'Drop: logs whose result is already stated, repeated reads of the same file, the step-by-step path to a conclusion, and dead ends (keep the lesson of each in one line).',
+    genericPreamble:
+      'This compaction was not requested at a task node (idle or automatic), so no handoff was written. Write the summary so work can resume without the transcript: ' +
+      'keep every instruction the user gave verbatim, never paraphrase; list open items, running background tasks and any question still waiting for the user\'s answer, each with how it reports back; ' +
+      'copy file paths, commands, error strings and IDs exactly; end the summary with "Next step".',
+    prevHandoff: 'Carried over from the previous handoff of this session (check against the transcript; drop what is finished):',
     tail: path => `Full handoff written to: ${path} (readable after compaction)`,
     none: '(none)',
     hTitle: node => `# Node handoff: ${node}`,
@@ -378,6 +385,11 @@ After "Queued", end the turn now: one line, call no more tools.
       '「常驻指令」逐字保留，不要转述；「待处理」每一项都要列出，写明各自如何回报；摘要以「下一步」收尾。' +
       '以下内容原样照抄、不要转述：带行号的文件路径、函数签名和关键代码行、报错原文、数值和 ID、用户最初的需求及之后目标的变化。' +
       '可以丢掉：结论已写明的日志、同一文件的重复读取、得出结论的逐步过程、走不通的路（每条留一行教训）。',
+    genericPreamble:
+      '这次压缩不是在任务节点上发起的（空闲或自动触发），没有写交接单。请把摘要写到无需原始对话也能接着干：' +
+      '用户给过的每一条指令逐字保留，不要转述；列出未完成事项、仍在运行的后台任务、以及还在等用户回答的问题，各写明如何回报；' +
+      '文件路径、命令、报错原文和 ID 原样照抄；摘要以「下一步」收尾。',
+    prevHandoff: '以下沿用本会话上一份交接单（请对照对话核实，已完成的可丢）：',
     tail: path => `完整交接单已写入：${path}（压缩后可回读）`,
     none: '（无）',
     hTitle: node => `# 节点交接：${node}`,
@@ -837,6 +849,42 @@ export function buildInstructions(
   return build(cur, msgs, it)
 }
 
+/**
+ * Instructions for a compaction the plugin did not start (idle, auto or manual without text): the generic preamble, the language rules, the hot-skill line,
+ * the session's original request and the previous handoff's standing orders and pending. Within INSTRUCTIONS_CAP: the request goes first, then the pending tail.
+ */
+export function buildFallbackInstructions(
+  lang: Lang,
+  o: { language?: LangRules; hotSkills?: readonly string[]; intent?: string; prev?: Pick<Handoff, 'standing_orders' | 'pending'> },
+): string {
+  const t = STRINGS[lang]
+  const hot = o.hotSkills ?? []
+  const shown = hot.slice(0, MAX_HOT_NAMES).join(', ')
+  const listed = hot.length > MAX_HOT_NAMES ? `${shown} ${t.skillMore(hot.length - MAX_HOT_NAMES)}` : shown
+  const head = [
+    t.genericPreamble,
+    ...(hasLang(o.language) ? [t.langInstruction(o.language.chat === '' ? undefined : o.language.chat)] : []),
+    ...(hot.length > 0 ? [t.skillInstruction(listed)] : []),
+  ]
+  const build = (intent: string | undefined, pending: readonly string[]): string => {
+    const out = [...head]
+    if (intent !== undefined) out.push(`## ${t.hIntent}`, fenced(intent))
+    const prev = o.prev
+    if (prev !== undefined && (prev.standing_orders.length > 0 || pending.length > 0)) {
+      out.push(t.prevHandoff)
+      if (prev.standing_orders.length > 0) out.push(`## ${t.hStanding}`, bullets(prev.standing_orders))
+      if (pending.length > 0) out.push(`## ${t.hPending}`, bullets(pending))
+    }
+    return out.join('\n\n')
+  }
+  let intent = o.intent
+  let pending = o.prev?.pending ?? []
+  if (build(intent, pending).length > INSTRUCTIONS_CAP) intent = undefined
+  while (build(intent, pending).length > INSTRUCTIONS_CAP && pending.length > 0) pending = pending.slice(0, -1)
+  const text = build(intent, pending)
+  return text.length > INSTRUCTIONS_CAP ? `${text.slice(0, INSTRUCTIONS_CAP - 6)}\n[...]` : text
+}
+
 export type Continuation = {
   node: string
   beforePct: number
@@ -1246,6 +1294,8 @@ type State = {
   exitTurn: boolean
   // Language rules of the last compaction request: kept across compactions, cleared with the conversation.
   lang?: LangRules
+  // The last handoff this session queued: feeds the instructions of a compaction the plugin did not start.
+  lastHandoff?: Handoff
   // Real user turns still owed the rule line after a compaction.
   langTurns: number
   // Chat language class the first assistant reply after a compaction is checked against.
@@ -1342,6 +1392,9 @@ type LogLine = {
   pSample?: number
   p?: number
   langSource?: string
+  trigger?: string
+  injected?: boolean
+  nth?: number
   expected?: string
   got?: string
   skill?: string
@@ -1563,6 +1616,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   const tiers = tierSkills([...state.skills.values()], h.keep_skills ?? [], h.drop_skills ?? [], state.reqs, state.cfg.hotWindow, state.profile.skills ?? {})
   state.seq = n
   state.lang = h.language
+  state.lastHandoff = h
   state.pending = {
     h,
     instructions: buildInstructions(h, msgs, path, state.cfg.language, intent, tiers.hot.map(s => s.name)),
@@ -1582,6 +1636,27 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   $.ui.status(S().statusQueued(v.h.node))
   await logLine($, { node: v.h.node, pct: g.pct, result: 'queued', langSource: merged.source })
   return { result: S().queued(g.pct) }
+}
+
+/** Instructions for a main compaction the plugin did not start; built from what the plugin already holds. */
+async function fallbackInstructions($: Dollar): Promise<string> {
+  let intent: string | undefined
+  try {
+    const root = await dataRoot($)
+    if (root !== undefined) {
+      const path = `${root}/${await $.session.id()}/intent.md`
+      if (await $.fs.exists(path)) {
+        const saved = await $.fs.read(path)
+        if (typeof saved === 'string' && saved !== '') intent = saved
+      }
+    }
+  } catch {
+    // The original request is a nice-to-have.
+  }
+  await state.trackQueue
+  const prev = state.lastHandoff
+  const tiers = tierSkills([...state.skills.values()], prev?.keep_skills ?? [], prev?.drop_skills ?? [], state.reqs, state.cfg.hotWindow, state.profile.skills ?? {})
+  return buildFallbackInstructions(state.cfg.language, { language: state.lang, hotSkills: tiers.hot.map(x => x.name), intent, prev })
 }
 
 /** Results the model reads as plain text; other shapes cannot carry a trailing note reliably. */
@@ -2000,6 +2075,7 @@ function resetConversation(): void {
   state.waitingNextTurn = false
   state.finalTry = false
   state.lang = undefined
+  state.lastHandoff = undefined
   state.langTurns = 0
   state.driftExpect = undefined
   state.skills.clear()
@@ -2380,7 +2456,21 @@ export const register: Register = (on, options) => {
 
   // Auto-compact and /compact shrink the context too; a pre-compaction step total would reopen the gate.
   on('session.compact', async ($, e, next) => {
-    const r = await next(e)
+    let ev = e
+    // 112 of 391 main compactions were idle or auto with no instructions, so nothing steered the summary. Typed `/compact <text>` stays.
+    if (e.agentId === undefined && e.trigger !== 'plugin') {
+      let injected: string | undefined
+      if ((e.instructions ?? '').trim() === '') {
+        try {
+          injected = await fallbackInstructions($)
+        } catch {
+          // Best effort: the compaction runs without them.
+        }
+      }
+      if (injected !== undefined) ev = { ...e, instructions: injected }
+      await logLine($, { result: 'external', trigger: e.trigger, injected: injected !== undefined })
+    }
+    const r = await next(ev)
     if (e.agentId === undefined && typeof r.skip !== 'string') {
       // Our own compaction is noted by runCompact, after the call returns.
       if (!state.compacting) await noteCompaction($).catch(() => {})
