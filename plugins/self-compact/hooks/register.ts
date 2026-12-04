@@ -2082,12 +2082,34 @@ async function onNodeSignal($: Dollar, e: Record<string, unknown>, r: unknown): 
 // A main turn with at least this many tool calls did a block of work.
 export const WORK_TURN_MIN_CALLS = 2
 
+/** Whether the last non-empty paragraph of an answer, fenced code removed, asks the user something (`?` or `？`). */
+export function endsWithQuestion(answer: string): boolean {
+  const paras = answer
+    .replace(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/g, '')
+    .split(/\n\s*\n/)
+    .map(x => x.trim())
+    .filter(x => x !== '')
+  const last = paras.at(-1)
+  return last !== undefined && /[?\uff1f]/.test(last)
+}
+
+/** A background agent the main loop spawned is still working: the check would be declined ("agents still running"). */
+async function mainAgentsRunning($: Dollar): Promise<boolean> {
+  try {
+    return (await $.agent.list()).some(a => a.parentId === undefined && (a.status === 'running' || a.status === 'pending'))
+  } catch {
+    return false
+  }
+}
+
 /** Turn-end fallback: after a node, a block of work or a long uncompacted stretch, ask Claude once whether to compact. */
-async function scheduleSelfCheck($: Dollar): Promise<void> {
+async function scheduleSelfCheck($: Dollar, answer = ''): Promise<void> {
   if (!state.cfg.turnEndCheck || state.compactCalled || state.idleSinceCheck) return
   if (state.lastTool === 'AskUserQuestion') return
   const g = await triggerGate($)
   if (g === undefined) return
+  // Below the node tier, 39% of declines were running agents or CI and 27% a plain-text question to the user. Skipping leaves the check step unspent.
+  if (g.tokens < g.t.node && (endsWithQuestion(answer) || (await mainAgentsRunning($)))) return
   const sig = state.turnSignal
   const weakOk = g.tokens >= g.t.node
   let key: string
@@ -2249,7 +2271,7 @@ export const register: Register = (on, options) => {
     }
     if (!e.isAborted && !state.exitAfter) {
       try {
-        await scheduleSelfCheck($)
+        await scheduleSelfCheck($, e.answer)
       } catch {
         // The self-check is best effort.
       }

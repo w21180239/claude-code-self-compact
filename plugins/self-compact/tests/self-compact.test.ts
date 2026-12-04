@@ -28,6 +28,7 @@ import {
   normalizePath,
   tierSkills,
   renderSkillSection,
+  endsWithQuestion,
 } from '../hooks/register'
 import type { Handoff, PEst, SkillUse } from '../hooks/register'
 
@@ -319,6 +320,8 @@ function engine(
     return { value: { startedAt: 0, context: usage, rateLimits: [] } }
   })
   on('session.messages', () => ({ value: messages }))
+  const agents: { id: string; status: string; parentId?: string }[] = []
+  on('agent.list', () => ({ value: agents as never }))
   on('tool.register', (_, e) => {
     registered.push(e as never)
     return { value: { tool: TOOL_FULL } }
@@ -417,7 +420,7 @@ function engine(
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number })
-  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail }
+  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail, agents }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -1607,15 +1610,69 @@ testZh('self-check: long context with no node and no compaction', async ($, on) 
   expect(w.submits.length).toBe(before)
 })
 
-testZh('self-check: a turn ending with a question still asks (completion summaries often do)', async ($, on) => {
-  const w = engine(on)
+test('endsWithQuestion: last paragraph outside fenced code, ? or fullwidth ?', () => {
+  expect(endsWithQuestion('Done.\n\nShall I merge it?')).toBe(true)
+  expect(endsWithQuestion('\u8981\u4e0d\u8981\u73b0\u5728\u5408\u5e76\uff1f')).toBe(true)
+  expect(endsWithQuestion('Why?\n\nDone, all green.')).toBe(false)
+  expect(endsWithQuestion('Done.\n\n```\nwhat is x?\n```')).toBe(false)
+  expect(endsWithQuestion('Is it ok?\n\n```sh\nls\n```\n')).toBe(true)
+  expect(endsWithQuestion('Done.\n\n```\nunclosed fence?')).toBe(false)
+  expect(endsWithQuestion('  \n')).toBe(false)
+})
+
+testZh('self-check: a turn ending with a question below the node tier is skipped, above it still asks', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  withProject(w, 87_000)
   await start($)
   await turnStart($, 't1')
   await gitMerge($)
   await turnComplete($, 't1', false, '要不要现在合并？')
   await w.clock.advance(1_500)
+  expect(w.submits.length).toBe(0)
+  // The skip leaves the step unspent: the next plain turn at the same level still asks.
+  await turnStart($, 't2')
+  await gitMerge($)
+  await turnComplete($, 't2', false, '合并完成。')
+  await w.clock.advance(1_500)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('compact_now')
+  // Past the node tier a question does not suppress (completion summaries often end with one).
+  w.usage.tokens = 300_000
+  await turnStart($, 't3')
+  await gitMerge($)
+  await turnComplete($, 't3', false, '要不要现在合并？')
+  await w.clock.advance(1_500)
+  expect(w.submits.length).toBe(2)
+})
+
+testZh('self-check: a running main-loop agent below the node tier skips; a subagent child, a finished agent or a failing list do not', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  withProject(w, 87_000)
+  await start($)
+  const turn = async (id: string) => {
+    await turnStart($, id)
+    await gitMerge($)
+    await turnComplete($, id)
+    await w.clock.advance(1_500)
+  }
+  w.agents.push({ id: 'a1', status: 'running' })
+  await turn('t1')
+  expect(w.submits.length).toBe(0)
+  w.agents[0].status = 'pending'
+  await turn('t2')
+  expect(w.submits.length).toBe(0)
+  // Only an agent the main loop spawned counts; a finished one does not.
+  w.agents[0] = { id: 'a2', status: 'running', parentId: 'a1' }
+  w.agents.push({ id: 'a3', status: 'completed' })
+  await turn('t3')
+  expect(w.submits.length).toBe(1)
+  // Past the node tier a running agent does not suppress.
+  w.agents.length = 0
+  w.agents.push({ id: 'a4', status: 'running' })
+  w.usage.tokens = 300_000
+  await turnStart($, 't4')
+  await turnComplete($, 't4', false, '不压')
+  await turn('t5')
+  expect(w.submits.length).toBe(2)
 })
 
 testZh('self-check: a work turn without a node signal asks', async ($, on) => {
