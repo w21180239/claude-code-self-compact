@@ -62,6 +62,7 @@ All per-conversation state (queue, baseline, counters, pending notes) is reset a
 The plugin refuses the call when `tokens < floor`. Every tier is derived from P, the learned post-compact size, and the payback formula in the cost model below:
 
 - floor = `max(C(floorCalls), floorPct x window)`, with `floorCalls` 20 and `floorPct` 0 by default
+- cold = `C(floorCalls + 20)`, the floor for a next request that is certain to be cache-cold (see Cost model)
 - node = `C(nodeCalls)`, `nodeCalls` 10
 - work = `C(workCalls)`, `workCalls` 8
 - urgent = `min(urgentK x 1k, 0.8 x limit)`, `urgentK` 350; limit is the engine's auto-compact point (`autoCompactWindow`, else the window). Every percent shown is of limit, as in /context and the status line; floorPct is of limit too
@@ -81,6 +82,8 @@ Relative to the input price: cache read 0.1x, 1-hour cache write 2x, output 5x. 
 | 65k | 224k | 189k | 124k |
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
+
+**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed: end of the work day, or an exit followed by a late resume), not compacting means rewriting the whole context once at the 2x cache-write price, which equals `2 / 0.1 = 20` cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 105k, the floor `C(20)` is 164k and the cold tier `C(40)` is 133k. `compact_now` takes it only on `cold_next: true` (see Gate).
 
 **Learning P.** The first main step after each compaction measures the real post-compact size (`pSample` in `log.jsonl`; `afterPct` is the summary size the compaction reported, not the size of the next request). `profile.json` under `~/.claude/self-compact/` keeps an exponentially weighted average (alpha 0.3) per project and globally. A sample more than 50% off the average is an outlier and moves it with alpha 0.1; three consecutive outliers in the same direction reset the average to their mean (n = 3). An estimate is trusted at n >= 3. Fallback order: this session's sample, the project estimate, the global estimate, then session baseline + 25k (baseline 65k when unknown, so 90k). The tool is registered once; a `tool.describe` hook renders its description with the tiers in tokens for the current P, and each learned sample invalidates the cached description. The engine sends the new text at the next compaction, so the description lags a learned P by one compaction and the prompt cache is kept (no `breakPromptCache`). The window the tiers and every percent are measured against is the compaction window, as in `/context` (per-model `autoCompactWindow`, for example 400k on a 1M model). It is known from the first render: `session.start` reads usage once, raced against 300 ms and with errors swallowed, before registering the tool (the describe hook itself never reads usage). When that read is not in time, the last `{ window, limit }` seen for the model id (`models` in `profile.json`, refreshed whenever a step reads a different pair) stands in, and only a model never seen falls back to a 1M reference window. A step that later reads a different window or limit (a `/model` switch, a settings change) invalidates the description once, like a learned P.
 

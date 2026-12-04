@@ -47,6 +47,7 @@ Claude 判断到了节点
 `tokens < floor` 时插件拒绝调用。各档都由 P（学到的压后大小）和下文成本模型的回本公式推出：
 
 - floor = `max(C(floorCalls), floorPct x window)`，默认 `floorCalls` 20、`floorPct` 0
+- cold = `C(floorCalls + 20)`，下一次请求必然缓存已冷时的下限（见成本模型）
 - node = `C(nodeCalls)`，`nodeCalls` 10
 - work = `C(workCalls)`，`workCalls` 8
 - urgent = `min(urgentK x 1k, 0.8 x limit)`，`urgentK` 350；limit 是引擎的自动压缩点（`autoCompactWindow`，未设则为窗口）。显示的百分比都按 limit 算，与 /context 和状态栏一致；floorPct 也按 limit 算
@@ -66,6 +67,8 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 65k | 224k | 189k | 124k |
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
+
+**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 105k 时，下限 `C(20)` 为 164k，冷启动档 `C(40)` 为 133k。`compact_now` 只有在 `cold_next: true` 时才使用（见门槛一节）。
 
 **学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比新学到的 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。分层和所有百分比的基准是压缩窗口，与 `/context` 一致（按模型的 `autoCompactWindow`，例如 1M 模型上的 400k）。首次渲染时它就已知：`session.start` 在注册工具前读一次 usage，与 300 ms 超时竞速，错误吞掉（describe 钩子本身从不读 usage）。这次读取没赶上时，用该模型 id 上次见到的 `{ window, limit }`（`profile.json` 的 `models`，任一步读到不同组合就刷新）顶替，只有从未见过的模型才回退到 1M 的参照窗口。之后某一步读到不同的窗口或上限（`/model` 切换、设置变更）时，描述会像学到新 P 一样失效一次。
 

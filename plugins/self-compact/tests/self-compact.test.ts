@@ -90,6 +90,24 @@ test('callsToTokens: P=87k matches the spec table', () => {
   expect(Math.round(callsToTokens(8, 87_000, 105_000) / 1000)).toBe(249)
 })
 
+test('thresholds: the cold tier is the break-even of floorCalls + 20 calls', () => {
+  // P = 103k, F = 105k: C(20) = 163.7k, C(40) = (1.05M + 40 * 103k) / 39 = 132.6k.
+  const t = thresholds(103_000, 1_000_000, DEFAULTS)
+  expect(Math.round(t.floor / 1000)).toBe(164)
+  expect(t.cold).toBe(callsToTokens(40, 103_000, 105_000))
+  expect(Math.round(t.cold / 1000)).toBe(133)
+  // floorCalls moves it: C(30 + 20), with a dearer compaction so the p + 25k raise stays out of the way.
+  const dear = { ...DEFAULTS, floorCalls: 30, compactCostK: 300 }
+  expect(thresholds(103_000, 1_000_000, dear).cold).toBe(callsToTokens(50, 103_000, 300_000))
+})
+
+test('thresholds: the cold tier is capped at urgent and raised to p + 25k', () => {
+  const small = thresholds(87_000, 200_000, { ...DEFAULTS, compactCostK: 300 })
+  expect(small.urgent).toBe(160_000)
+  expect(small.cold).toBe(160_000)
+  expect(thresholds(100_000, 1_000_000, { ...DEFAULTS, compactCostK: 50 }).cold).toBe(125_000)
+})
+
 test('thresholds: 1M window, P=87k', () => {
   const t = thresholds(87_000, 1_000_000, DEFAULTS)
   expect(t.urgent).toBe(350_000)

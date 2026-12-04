@@ -501,10 +501,13 @@ export function callsToTokens(n: number, p: number, fixedCost: number): number {
   return (10 * fixedCost + n * p) / (n - 1)
 }
 
-export type Thresholds = { p: number; window: number; floor: number; node: number; work: number; urgent: number; heavy: boolean }
+export type Thresholds = { p: number; window: number; floor: number; cold: number; node: number; work: number; urgent: number; heavy: boolean }
 
 // A compaction must free at least this much, so no tier sits at or below the post-compact size.
 const MIN_GAIN_K = 25
+
+// A cold next request rewrites the whole context at 2x cache write: 2 / 0.1 = 20 cache reads, so the cold break-even is C(n + 20).
+export const COLD_EXTRA_CALLS = 20
 
 /** Tier sizes in tokens from the post-compact size p: capped at urgent (80% of the auto-compact limit at most), then raised to p + MIN_GAIN_K. */
 export function thresholds(p: number, window: number, cfg: Config, limit = window): Thresholds {
@@ -519,6 +522,7 @@ export function thresholds(p: number, window: number, cfg: Config, limit = windo
     p,
     window: base,
     floor: tier(Math.max(c(cfg.floorCalls), (cfg.floorPct / 100) * base)),
+    cold: tier(c(cfg.floorCalls + COLD_EXTRA_CALLS)),
     node: tier(c(cfg.nodeCalls)),
     work: tier(c(cfg.workCalls)),
     urgent: tier(urgent),
