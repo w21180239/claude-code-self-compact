@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1 - 2026-12-04
+
+- Added: a cold tier, `C(floorCalls + 20)`. When the next request is certain to be cache-cold (the 1-hour TTL has passed), not compacting rewrites the whole context once at 2x cache write, the price of 20 cache reads, so the break-even moves from `C(20)` to `C(40)`: with P = 103k and F = 105k, 164k becomes 133k.
+- Added: `compact_now` input `cold_next` (boolean). With `true` (the next request comes after more than an hour: end of the work day, stepping away) the gate passes from the cold tier up with no confirmation dialog, so an unattended session never blocks; below it the call is denied with a reason that names the cold tier. The `queued` and `denied:*` log rows carry `cold: true`. The tool description names the cold floor in one clause.
+- Added: the `/exit` gate learns how often exited sessions come back. `profile.json` keeps `exits: { n, resumed, recent }`; an exit compaction counts the session once and a `session.start` with a remembered session id counts a resume. From 10 exits on, the exit threshold is `C(max(2, round(r x (floorCalls + 20))))` with r = resumed / n, and `compact_now` during the exit check is gated at the same tier. Before 10 exits the exit threshold is the floor, as in 0.11.0.
+
 ## 0.11.0 - 2026-12-04
 
 - Added: fallback instructions for compactions the plugin did not start. A main-session `session.compact` that is not `plugin` and has empty instructions (112 of 391 in three weeks of logs: idle or auto) now carries a generic preamble, the language rules, the hot-skill line, the original request and the last handoff's standing orders and pending, within the 8,000-character cap. Typed `/compact <text>` and subagents are untouched. Log row `external` with `trigger` and `injected`.
