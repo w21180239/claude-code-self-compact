@@ -533,6 +533,7 @@ export function currentThresholds(window: number, limit?: number): Thresholds {
 
 // Window assumed where the engine has not reported one (the tool description at session start).
 const REF_WINDOW = 1_000_000
+const PRIME_TIMEOUT_MS = 300
 const tiers = (cfg: Config, t?: Thresholds): Thresholds => t ?? thresholds(pickP(state.profile, state.cwd ?? '', state.sessionP, state.baseline), REF_WINDOW, cfg)
 
 /** "213k (21%)", full-width brackets in Chinese. */
@@ -1264,6 +1265,11 @@ type State = {
   window?: number
   /** Last auto-compact limit read by usageOf (breakdown.maxTokens). */
   limit?: number
+  /** The main model's id, the key of profile.models. */
+  model?: string
+  /** The window/limit the cached description was rendered with, and the one an invalidate was last requested for. */
+  describedBasis?: string
+  invalidatedFor?: string
   // Context tokens of the last main-loop request, for when the engine cannot measure.
   lastStepTokens?: number
   seq: number
@@ -1453,7 +1459,10 @@ async function dataRoot($: Dollar): Promise<string | undefined> {
 // ---- profile ----
 
 export type PEst = { p: number; n: number; out?: { dir: 1 | -1; samples: number[] } }
-export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior> }
+export type ModelWindow = { window: number; limit: number }
+// Last seen window and compaction limit per model id: the fallback for the first description of a session.
+export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior>; models?: Record<string, ModelWindow> }
+const MAX_MODELS = 20
 
 const OUTLIER_FRAC = 0.5
 const OUTLIER_RESET = 3
@@ -1509,11 +1518,13 @@ export function parseProfile(text: string | undefined): Profile {
     const raw = typeof r.byProject === 'object' && r.byProject !== null && !Array.isArray(r.byProject) ? r.byProject : {}
     const byProject: Record<string, PEst> = {}
     for (const [key, est] of Object.entries(raw)) if (key !== '__proto__' && validEst(est)) byProject[key] = est
-    const { global: g, skills: rawSkills, ...rest } = r
+    const { global: g, skills: rawSkills, models: rawModels, ...rest } = r
     const skills = parseSkillPriors(rawSkills)
+    const models = parseModels(rawModels)
     const out: Profile = { ...rest, byProject }
     if (validEst(g)) out.global = g
     if (skills !== undefined) out.skills = skills
+    if (models !== undefined) out.models = models
     return out
   } catch {
     return { byProject: {} }
@@ -1531,6 +1542,18 @@ async function loadProfile($: Dollar): Promise<Profile> {
   } catch {
     return { byProject: {} }
   }
+}
+
+const validWindow = (v: unknown): v is ModelWindow => {
+  const m = v as ModelWindow
+  return typeof v === 'object' && v !== null && Number.isFinite(m.window) && m.window > 0 && Number.isFinite(m.limit) && m.limit > 0
+}
+
+function parseModels(v: unknown): Record<string, ModelWindow> | undefined {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined
+  const out: Record<string, ModelWindow> = {}
+  for (const [key, m] of Object.entries(v)) if (key !== '__proto__' && validWindow(m)) out[key] = { window: m.window, limit: m.limit }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /** Re-reads profile.json, applies `mutate`, writes it back; queued behind log writes, never throws. An unreadable file is left alone. */
@@ -1984,16 +2007,93 @@ async function usageOf($: Dollar): Promise<Usage> {
   const cap = typeof max === 'number' && max > 0 ? max : undefined
   const window = context.window || cap
   const limit = cap !== undefined && window ? Math.min(cap, window) : window
+  const changed = window !== undefined && (state.window !== window || state.limit !== limit)
   if (window) state.window = window
   if (limit) state.limit = limit
+  if (changed) {
+    await rememberWindow($, window, limit)
+    stalePercents($, window, limit)
+  }
   return contextOf({ tokens: context.tokens, window, limit })
+}
+
+const basisKey = (window: number, limit?: number): string => `${window}/${limit ?? window}`
+
+/** What the tool description is rendered against: the last read, else this model's last seen, else REF_WINDOW. describe must never read usage itself. */
+function describeBasis(): { window: number; limit?: number } {
+  if (state.window) return { window: state.window, limit: state.limit }
+  const m = state.model !== undefined ? state.profile.models?.[state.model] : undefined
+  return m ?? { window: REF_WINDOW }
+}
+
+function describeNow(): string {
+  const b = describeBasis()
+  state.describedBasis = basisKey(b.window, b.limit)
+  return S().description(state.cfg, currentThresholds(b.window, b.limit))
+}
+
+/** A new window or limit (a /model switch, a settings change) rewrites the cached description at the next compaction, as a learned P does. */
+function stalePercents($: Dollar, window: number, limit?: number): void {
+  const key = basisKey(window, limit)
+  if (state.describedBasis === undefined || key === state.describedBasis || key === state.invalidatedFor) return
+  state.invalidatedFor = key
+  try {
+    $.ui.invalidate('tool.describe')
+  } catch {
+    // The old description stays until the next session.
+  }
+}
+
+/** Stores the window and limit just read under the main model's id. Best effort. */
+async function rememberWindow($: Dollar, window: number, limit?: number): Promise<void> {
+  try {
+    const model = await $.session.model()
+    if (typeof model !== 'string' || model === '') return
+    state.model = model
+    const seen: ModelWindow = { window, limit: limit ?? window }
+    const cur = state.profile.models?.[model]
+    if (cur !== undefined && cur.window === seen.window && cur.limit === seen.limit) return
+    const put = (p: Profile) => {
+      const models = { ...p.models }
+      delete models[model]
+      models[model] = seen
+      for (const key of Object.keys(models)) if (Object.keys(models).length > MAX_MODELS) delete models[key]
+      p.models = models
+    }
+    put(state.profile)
+    await saveProfile($, put)
+  } catch {
+    // The fallback is a nicety.
+  }
+}
+
+/** Session start: the model's id and one usage read, raced against a short timeout (usage may be slow before the first request); errors are swallowed. */
+async function primeWindow($: Dollar): Promise<void> {
+  let timer: Timer | undefined
+  const timeout = new Promise<void>(resolve => {
+    timer = $.clock.after(PRIME_TIMEOUT_MS, resolve)
+  })
+  const read = (async () => {
+    try {
+      const model = await $.session.model()
+      if (typeof model === 'string' && model !== '') state.model = model
+    } catch {
+      // No model id: no per-model fallback.
+    }
+    await usageOf($)
+  })().catch(() => {})
+  try {
+    await Promise.race([read, timeout])
+  } finally {
+    timer?.cancel()
+  }
 }
 
 /** Registers compact_now; the `tool.describe` hook keeps its text current. */
 async function registerTool($: Dollar): Promise<void> {
   await $.tool.register({
     name: TOOL,
-    description: S().description(state.cfg, currentThresholds(state.window ?? REF_WINDOW, state.limit)),
+    description: describeNow(),
     inputSchema: inputSchema(S()),
     isDeferred: false,
   })
@@ -2270,6 +2370,8 @@ export const register: Register = (on, options) => {
     state.profile = await loadProfile($)
     const stale = deprecatedKeys(options as Record<string, unknown> | undefined)
     if (stale.length > 0) await logLine($, { result: 'deprecated', reason: stale.join(',') })
+    // So the first description already carries the compaction window /context shows.
+    await primeWindow($)
     await registerTool($)
     return next(e)
   })
@@ -2284,7 +2386,9 @@ export const register: Register = (on, options) => {
     if (describing) return next(e)
     describing = true
     try {
-      const t = currentThresholds(state.window ?? REF_WINDOW, state.limit)
+      const b = describeBasis()
+      const t = currentThresholds(b.window, b.limit)
+      state.describedBasis = basisKey(b.window, b.limit)
       if (t.p !== lastDescribedP) {
         lastDescribedP = t.p
         await logLine($, { result: 'tool-describe', p: t.p })

@@ -174,7 +174,7 @@ P 的来源：每次压缩后的第一个主轮请求是压后大小的真实测
 
 - `<session-id>/handoff-<n>.md`：渲染后的交接单，加上你最初的需求和最近 5 条真实消息。
 - `<session-id>/intent.md`：你在本会话的第一条消息，上限 1,500 字符。
-- `profile.json`：学到的压后大小 P，以及按 skill 记录的 `skills: { <name>: { compactions, refMisses } }`；P 按项目（以 cwd 绝对路径为键）和全局各一份，附样本数。
+- `profile.json`：学到的压后大小 P，以及按 skill 记录的 `skills: { <name>: { compactions, refMisses } }`；P 按项目（以 cwd 绝对路径为键）和全局各一份，附样本数；以及 `models: { <模型 id>: { window, limit } }`，每个模型上次见到的窗口和压缩上限，用来给会话的第一份工具描述定基准。
 - `log.jsonl`：每次请求一行 JSON，字段有 `ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`）、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`、`langSource`（对话语言的来源：`tool`、`inherited`、`detected` 或 `none`；在 `queued` 和 `done` 上）、`expected`、`got` 和 `nth`（在 `lang-drift` 上：对话语言类别、压缩后前 3 条助手回复之一的类别，以及是第几条）、`beforePct`、`afterPct`、`durationMs`、`pSample`（压后实测大小）、`p`（当时采用的 P）。`done` 和 `preempted` 行可带 `skills`（`{ hot, done, inlinedK, listed }`：热和已完成的 skill 名、内联的千 token 数、只列路径的参考文件数）；`skill-ref-miss` 和 `skill-ref-reread` 带 `skill` 和 `path`。
 
 数据不会离开你的机器。插件不发起网络请求，也没有依赖。压缩本身用的是 Claude Code 自带的 `$.session.compact`，所以摘要由你这次会话所用的同一个模型和账号生成。交接文件里是你在对话中的原话，想删随时可以删这个目录。

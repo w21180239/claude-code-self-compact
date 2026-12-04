@@ -323,6 +323,8 @@ function engine(
     return { value: { startedAt: 0, context: usage, rateLimits: [] } }
   })
   on('session.messages', () => ({ value: messages }))
+  const model = { id: 'opus-x' }
+  on('session.model', () => ({ value: model.id }))
   const agents: { id: string; status: string; parentId?: string }[] = []
   on('agent.list', () => ({ value: agents as never }))
   on('tool.register', (_, e) => {
@@ -423,7 +425,7 @@ function engine(
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number })
-  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail, agents }
+  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail, agents, model }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -2284,6 +2286,89 @@ test('learnSample: a throwing ui.invalidate does not stop the rest of the step',
   expect(w.log().some(l => l.result === 'p-sample')).toBe(true)
   expect(w.invalidated).toEqual([])
   expect(await ctxOf($)).toMatch(/is still \d+k/)
+})
+
+// ---- percents match /context (compaction window) ----
+
+const W400 = { tokens: 150_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never
+/** The description's floor tier as /context would show it on a 400k compaction window. */
+const floorText400 = () => {
+  const t = thresholds(87_000, 1_000_000, DEFAULTS, 400_000)
+  return { k: `${Math.round(t.floor / 1000)}k`, pct: Math.round((t.floor / 400_000) * 100) }
+}
+
+test('first description: tiers are percents of the compaction window read at session start', async ($, on) => {
+  const w = engine(on, W400)
+  withProject(w, 87_000)
+  await start($)
+  const f = floorText400()
+  const d = w.registered[0].description
+  expect(d).toContain(`${f.k} (${f.pct}%)`)
+  expect(d).not.toContain('147k (15%)')
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+})
+
+test('first description: usage unavailable at start falls back to the window profile.json saved for this model', async ($, on) => {
+  const w = engine(on, W400)
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: { '/': { p: 87_000, n: 3 } }, models: { 'opus-x': { window: 1_000_000, limit: 400_000 } } }))
+  w.fail.usage = true
+  await start($)
+  const f = floorText400()
+  expect(w.registered[0].description).toContain(`${f.k} (${f.pct}%)`)
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+  // Another model has no entry: the reference window.
+  const w2 = w.registered.length
+  expect(w2).toBe(1)
+})
+
+test('first description: no reading and no saved window use the reference window', async ($, on) => {
+  const w = engine(on, W400)
+  withProject(w, 87_000)
+  w.fail.usage = true
+  await start($)
+  expect(w.registered[0].description).toContain('147k (15%)')
+})
+
+test('window profile: the last seen window and limit are saved per model id', async ($, on) => {
+  const w = engine(on, W400)
+  await start($)
+  const saved = () => JSON.parse(w.files.get(`${ROOT}/profile.json`) as string) as { models?: Record<string, { window: number; limit: number }> }
+  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 } })
+  w.model.id = 'other'
+  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 200_000 }
+  await modelStep($, w, 65_000)
+  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 }, other: { window: 1_000_000, limit: 200_000 } })
+})
+
+test('parseProfile: a malformed models key is dropped, a valid entry kept', () => {
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: 'x' })).models).toBeUndefined()
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: { a: { window: -1, limit: 5 }, b: { window: 1e6, limit: 'x' }, c: { window: 1e6, limit: 4e5 } } })).models).toEqual({ c: { window: 1e6, limit: 4e5 } })
+  expect(parseProfile(JSON.stringify({ byProject: {}, models: [1] })).models).toBeUndefined()
+})
+
+test('a step that reads a different limit invalidates the description once', async ($, on) => {
+  const w = engine(on)
+  withProject(w, 87_000)
+  await start($)
+  await modelStep($, w, 65_000)
+  expect(w.invalidated).toEqual([])
+  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 400_000 }
+  await modelStep($, w, 66_000)
+  await modelStep($, w, 67_000)
+  expect(w.invalidated).toEqual(['tool.describe'])
+  const f = floorText400()
+  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
+  // Once rendered against the new limit, the same reading invalidates nothing more.
+  await modelStep($, w, 68_000)
+  expect(w.invalidated).toEqual(['tool.describe'])
+})
+
+test('percents everywhere are tokens over the compaction window', async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
+  await start($)
+  const r = await call($, HANDOFF)
+  expect(r.deny).toContain('25%')
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 25 })
 })
 
 test('tool.describe: never reads usage, so a breakdown cannot re-enter it', async ($, on) => {
