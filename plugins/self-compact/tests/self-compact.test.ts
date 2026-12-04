@@ -548,6 +548,60 @@ testZh('tool: below floor without user_requested never asks', async ($, on) => {
   expect(asked.length).toBe(0)
 })
 
+// ---- cold_next ----
+// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119k.
+
+test('tool: cold_next between the cold tier and the floor queues with no dialog', async ($, on) => {
+  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
+  w.ask.answer = 'Compact now'
+  await start($)
+  const denied = await call($, HANDOFF)
+  expect(denied.deny).toContain('150k')
+  const r = await call($, { ...HANDOFF, cold_next: true })
+  expect(r.deny).toBeUndefined()
+  expect(w.ask.calls.length).toBe(0)
+  expect(w.handoffs().length).toBe(1)
+  expect(w.log().at(-1)).toMatchObject({ result: 'queued', cold: true })
+})
+
+test('tool: cold_next below the cold tier is denied naming the cold tier, even when user_requested', async ($, on) => {
+  const w = engine(on, { tokens: 110_000, window: 1_000_000 })
+  w.ask.answer = 'Compact now'
+  await start($)
+  const r = await call($, { ...HANDOFF, cold_next: true, user_requested: true })
+  expect(r.deny).toContain('cold-tier threshold')
+  expect(r.deny).toContain('119k')
+  expect(w.ask.calls.length).toBe(0)
+  expect(w.handoffs()).toEqual([])
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', cold: true })
+})
+
+test('tool: only cold_next === true selects the cold tier', async ($, on) => {
+  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
+  await start($)
+  for (const v of ['true', 1, false]) expect((await call($, { ...HANDOFF, cold_next: v })).deny).toContain('150k')
+  expect(w.handoffs()).toEqual([])
+})
+
+testZh('tool: cold_next below the cold tier reads in Chinese', async ($, on) => {
+  engine(on, { tokens: 110_000, window: 1_000_000 })
+  await start($)
+  const r = await call($, { ...HANDOFF, cold_next: true })
+  expect(r.deny).toContain('冷启动门槛')
+})
+
+test('tool description names cold_next and its floor', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  expect(w.registered[0].description).toContain('cold_next=true (next request >1h away): floor 119k (12%)')
+})
+
+testZh('tool description (zh) names cold_next and its floor', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  expect(w.registered[0].description).toContain('cold_next=true（下次请求在 1 小时后）：下限 119k（12%）')
+})
+
 testZh('tool: missing usage denies without throwing', async ($, on) => {
   engine(on, {})
   await start($)
@@ -1336,7 +1390,7 @@ testZh('tool description (zh): short, with tiers, nodes, anti-nodes and the end-
   const w = engine(on)
   await start($)
   const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(680)
+  expect(d.length).toBeLessThanOrEqual(710)
   for (const s of ['150k（15%）', '217k（22%）', '350k（35%）', '好节点', '反节点', '标出节点', '不要再调用']) expect(d).toContain(s)
 })
 
@@ -1412,7 +1466,7 @@ test('tool description (en): short with tiers, nodes, anti-nodes and end-the-tur
   const w = engine(on)
   await start($)
   const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(800)
+  expect(d.length).toBeLessThanOrEqual(860)
   for (const s of ['150k (15%)', '217k (22%)', '350k (35%)', 'Good nodes', 'Anti-nodes', 'flags nodes', 'end the turn now', 'call no more tools']) {
     expect(d).toContain(s)
   }
@@ -1962,7 +2016,7 @@ test('tool description: tiers come from config', { options: { floorPct: 20 } }, 
   expect(d).toContain('<200k (20%) denied')
   expect(d).toContain('200k (20%)-217k (22%)')
   expect(d).not.toContain('15%')
-  expect(d.length).toBeLessThanOrEqual(800)
+  expect(d.length).toBeLessThanOrEqual(860)
 })
 
 test('tool description (zh): tiers come from config', { options: { language: 'zh', floorPct: 20, urgentK: 300 } }, async ($, on) => {
@@ -3029,6 +3083,16 @@ test('compact_now: the schema describes keep_skills and drop_skills in both lang
   expect(schema.required).not.toContain('keep_skills')
   expect(STRINGS.zh.keep_skills).not.toBe(STRINGS.en.keep_skills)
   expect(STRINGS.zh.drop_skills).not.toBe(STRINGS.en.drop_skills)
+})
+
+test('compact_now: the schema has an optional boolean cold_next, described in both languages', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  const schema = (w.registered[0] as unknown as { inputSchema: { required: string[]; properties: Record<string, { description: string; type: string }> } }).inputSchema
+  expect(schema.properties.cold_next.type).toBe('boolean')
+  expect(schema.properties.cold_next.description).toBe(STRINGS.en.cold_next)
+  expect(schema.required).not.toContain('cold_next')
+  expect(STRINGS.zh.cold_next).not.toBe(STRINGS.en.cold_next)
 })
 
 const skillCall = ($: Dollar, skill: string) => $.tool.call({ tool: 'Skill', skill } as never)

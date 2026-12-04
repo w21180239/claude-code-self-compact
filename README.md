@@ -30,7 +30,7 @@ The node and anti-node lists below were drawn from 214 manual compactions in the
 <p align="center"><img src="./repo-assets/flow.svg" alt="Flow: Claude calls compact_now and the request is queued; the turn ends; native compaction runs with the handoff as instructions; a continuation prompt resumes work" width="100%"></p>
 
 1. Claude judges it is at a node and calls `mcp__self-compact__compact_now(handoff)`.
-2. The gate checks context size. Too small: the call is denied with the current percentage and the floor, unless the user asked for the compaction (`user_requested: true`): then the plugin asks the user in a choice dialog, and only "Compact now" lets it through. Otherwise the plugin writes `handoff-<n>.md`, queues the request and returns "scheduled". Claude ends the turn with one line.
+2. The gate checks context size. Too small: the call is denied with the current percentage and the floor, unless the user asked for the compaction (`user_requested: true`): then the plugin asks the user in a choice dialog, and only "Compact now" lets it through. Otherwise the plugin writes `handoff-<n>.md`, queues the request and returns "scheduled". Claude ends the turn with one line. A call with `cold_next: true` (the next request comes after more than an hour, as at the end of the work day) is gated at the cold tier instead, and never asks the user.
 3. After the main turn completes (not aborted), a 1.5 s debounce, then a re-check of usage and `$.session.compact({ instructions })` with Claude's handoff as the instructions. A skip or error retries every 2 s up to 5 times, then once more at the next turn end, then gives up with a toast and a note to Claude.
 4. On success the plugin shows a toast (`A% -> B%`), logs the run and submits a continuation prompt: node, before and after, handoff path, `next`, standing orders and pending items verbatim.
 
@@ -70,6 +70,7 @@ The plugin derives every threshold from P, the learned post-compact size (see th
 | Context | Behavior |
 | --- | --- |
 | below the floor (`C(20)`) | denied by the plugin; a user-requested call asks the user to confirm |
+| cold tier (`C(40)`) to the floor | passes only with `cold_next: true`, with no dialog |
 | floor to node (`C(10)`) | big phase handoffs only (spec to plan, plan to implementation, MR up to review) |
 | node (`C(10)`) and up | any clean node |
 | node, then every 5% | nudge |
@@ -136,6 +137,8 @@ Assumptions: relative to the input price, cache read is 0.1x, 1-hour cache write
 | 65k | 224k | 189k | 124k |
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
+
+**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed), not compacting means rewriting the whole context once at 2x cache write, the price of 20 cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 105k the floor `C(20)` is 164k and the cold tier `C(40)` is 133k. Only `compact_now` calls with `cold_next: true` use it.
 
 Where P comes from: the first main step after each compaction is a real measurement of the post-compact size, stored in `~/.claude/self-compact/profile.json` as an exponentially weighted average (alpha 0.3) per project and globally. A sample more than 50% away from the average is an outlier and moves it less (alpha 0.1); three outliers in a row in the same direction reset the average to their mean. An estimate is trusted from 3 samples. Until then P falls back in order to this session's sample, the project's estimate, the global estimate, then the session baseline plus 25k (the baseline is 65k when unknown, so P = 90k). `afterPct` in `log.jsonl` is the size the compaction reported, which is the summary; `pSample` is the measured size of the first real request after it.
 
