@@ -819,6 +819,31 @@ testZh('executor: a thrown compact error is retried like a skip', async ($, on) 
   expect(w.log().at(-1)?.result).toBe('done')
 })
 
+testZh('executor: a confirmed request below the floor compacts, not preempted', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '现在压缩'
+  await start($)
+  await turnStart($, 't1')
+  await call($, { ...HANDOFF, user_requested: true })
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.log().map(l => l.result)).not.toContain('preempted')
+})
+
+testZh('executor: a confirmed request is preempted once the context has shrunk', async ($, on) => {
+  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
+  w.ask.answer = '现在压缩'
+  await start($)
+  await turnStart($, 't1')
+  await call($, { ...HANDOFF, user_requested: true })
+  await turnComplete($, 't1')
+  w.usage.tokens = 60_000
+  await w.clock.advance(1_500)
+  expect(w.compactCalls.length).toBe(0)
+  expect(w.log().at(-1)?.result).toBe('preempted')
+})
+
 testZh('auto-compact preempts', async ($, on) => {
   const w = await queued($, on)
   w.usage.tokens = 90_000 // auto-compact ran between the request and the executor
