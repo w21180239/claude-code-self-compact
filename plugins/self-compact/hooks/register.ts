@@ -2156,6 +2156,8 @@ export const register: Register = (on, options) => {
   })
 
   let describing = false
+  // Describe re-runs after every invalidate; log only a changed P (994 of 2677 log lines were repeats).
+  let lastDescribedP: number | undefined
 
   // The engine caches the answer until `$.ui.invalidate('tool.describe')`; a changed one reaches the model at the next compaction.
   on('tool.describe', { tool: TOOL_FULL }, async ($, e, next) => {
@@ -2164,7 +2166,10 @@ export const register: Register = (on, options) => {
     describing = true
     try {
       const t = currentThresholds(state.window ?? REF_WINDOW, state.limit)
-      await logLine($, { result: 'tool-describe', p: t.p })
+      if (t.p !== lastDescribedP) {
+        lastDescribedP = t.p
+        await logLine($, { result: 'tool-describe', p: t.p })
+      }
       return { ...(await next(e)), description: S().description(state.cfg, t) }
     } finally {
       describing = false

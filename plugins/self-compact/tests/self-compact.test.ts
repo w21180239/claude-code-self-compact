@@ -2139,6 +2139,23 @@ test('tool.describe: never reads usage, so a breakdown cannot re-enter it', asyn
   expect(w.usageCalls.length).toBe(before)
 })
 
+test('tool.describe: logs only when P changes', async ($, on) => {
+  const w = engine(on)
+  withProject(w, 87_000)
+  await start($)
+  await describeTool($)
+  await describeTool($)
+  await describeTool($)
+  const rows = () => w.log().filter(l => l.result === 'tool-describe')
+  expect(rows().length).toBe(1)
+  await modelStep($, w, 65_000)
+  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
+  await modelStep($, w, 60_000)
+  await describeTool($)
+  await describeTool($)
+  expect(rows().map(l => (l as { p?: number }).p)).toEqual([87_000, 60_000])
+})
+
 test('tool.describe: re-entrant describe passes through unchanged', async ($, on) => {
   const w = engine(on)
   await start($)
