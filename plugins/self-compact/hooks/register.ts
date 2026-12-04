@@ -509,7 +509,7 @@ export function callsToTokens(n: number, p: number, fixedCost: number): number {
   return (10 * fixedCost + n * p) / (n - 1)
 }
 
-export type Thresholds = { p: number; window: number; floor: number; cold: number; node: number; work: number; urgent: number; heavy: boolean }
+export type Thresholds = { p: number; window: number; floor: number; cold: number; exit: number; node: number; work: number; urgent: number; heavy: boolean }
 
 // A compaction must free at least this much, so no tier sits at or below the post-compact size.
 const MIN_GAIN_K = 25
@@ -517,8 +517,8 @@ const MIN_GAIN_K = 25
 // A cold next request rewrites the whole context at 2x cache write: 2 / 0.1 = 20 cache reads, so the cold break-even is C(n + 20).
 export const COLD_EXTRA_CALLS = 20
 
-/** Tier sizes in tokens from the post-compact size p: capped at urgent (80% of the auto-compact limit at most), then raised to p + MIN_GAIN_K. */
-export function thresholds(p: number, window: number, cfg: Config, limit = window): Thresholds {
+/** Tier sizes in tokens from the post-compact size p: capped at urgent (80% of the auto-compact limit at most), then raised to p + MIN_GAIN_K.. `resume` is the learned exit-resume rate: it weights the cold break-even for /exit; without it the exit tier is the floor. */
+export function thresholds(p: number, window: number, cfg: Config, limit = window, resume?: number): Thresholds {
   const cost = cfg.compactCostK * 1_000
   const c = (n: number) => callsToTokens(n, p, cost)
   const minTier = p + MIN_GAIN_K * 1_000
@@ -526,11 +526,13 @@ export function thresholds(p: number, window: number, cfg: Config, limit = windo
   const base = Math.min(limit, window)
   const urgent = Math.min(cfg.urgentK * 1_000, 0.8 * base)
   const tier = (v: number) => Math.max(Math.min(v, urgent), minTier)
+  const floorTier = tier(Math.max(c(cfg.floorCalls), (cfg.floorPct / 100) * base))
   return {
     p,
     window: base,
-    floor: tier(Math.max(c(cfg.floorCalls), (cfg.floorPct / 100) * base)),
+    floor: floorTier,
     cold: tier(c(cfg.floorCalls + COLD_EXTRA_CALLS)),
+    exit: resume === undefined ? floorTier : tier(Math.max(c(Math.max(2, Math.round(resume * (cfg.floorCalls + COLD_EXTRA_CALLS)))), (cfg.floorPct / 100) * base)),
     node: tier(c(cfg.nodeCalls)),
     work: tier(c(cfg.workCalls)),
     urgent: tier(urgent),
@@ -540,7 +542,7 @@ export function thresholds(p: number, window: number, cfg: Config, limit = windo
 
 /** Tiers for the current post-compact size p: this session's sample, else the learned profile, else baseline + 25k. */
 export function currentThresholds(window: number, limit?: number): Thresholds {
-  return thresholds(pickP(state.profile, state.cwd ?? '', state.sessionP, state.baseline), window, state.cfg, limit)
+  return thresholds(pickP(state.profile, state.cwd ?? '', state.sessionP, state.baseline), window, state.cfg, limit, exitResumeRate(state.profile.exits))
 }
 
 // Window assumed where the engine has not reported one (the tool description at session start).
@@ -556,7 +558,7 @@ const tierText = (cfg: Config, t: Thresholds, tier: 'floor' | 'cold' | 'node' | 
 
 export type GateResult = { ok: true; pct: number } | { ok: false; reason: string; pct?: number }
 
-export function gate(u: Usage, t: Thresholds, lang: Lang, tier: 'floor' | 'cold' = 'floor'): GateResult {
+export function gate(u: Usage, t: Thresholds, lang: Lang, tier: 'floor' | 'cold' | 'exit' = 'floor'): GateResult {
   const pct = pctOf(u)
   if (pct === undefined || u.tokens === undefined || !u.window) {
     return { ok: false, reason: STRINGS[lang].gateNoUsage }
@@ -1474,8 +1476,12 @@ async function dataRoot($: Dollar): Promise<string | undefined> {
 
 export type PEst = { p: number; n: number; out?: { dir: 1 | -1; samples: number[] } }
 export type ModelWindow = { window: number; limit: number }
+// Exit compactions: how many, how many of their sessions came back (n counts a session once), and the ids still waiting for a resume.
+export type ExitStats = { n: number; resumed: number; recent: string[] }
+const EXIT_RECENT_MAX = 50
+const EXIT_MIN_N = 10
 // Last seen window and compaction limit per model id: the fallback for the first description of a session.
-export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior>; models?: Record<string, ModelWindow> }
+export type Profile = { global?: PEst; byProject: Record<string, PEst>; skills?: Record<string, SkillPrior>; models?: Record<string, ModelWindow>; exits?: ExitStats }
 const MAX_MODELS = 20
 
 const OUTLIER_FRAC = 0.5
@@ -1532,13 +1538,15 @@ export function parseProfile(text: string | undefined): Profile {
     const raw = typeof r.byProject === 'object' && r.byProject !== null && !Array.isArray(r.byProject) ? r.byProject : {}
     const byProject: Record<string, PEst> = {}
     for (const [key, est] of Object.entries(raw)) if (key !== '__proto__' && validEst(est)) byProject[key] = est
-    const { global: g, skills: rawSkills, models: rawModels, ...rest } = r
+    const { global: g, skills: rawSkills, models: rawModels, exits: rawExits, ...rest } = r
     const skills = parseSkillPriors(rawSkills)
     const models = parseModels(rawModels)
+    const exits = parseExits(rawExits)
     const out: Profile = { ...rest, byProject }
     if (validEst(g)) out.global = g
     if (skills !== undefined) out.skills = skills
     if (models !== undefined) out.models = models
+    if (exits !== undefined) out.exits = exits
     return out
   } catch {
     return { byProject: {} }
@@ -1561,6 +1569,20 @@ async function loadProfile($: Dollar): Promise<Profile> {
 const validWindow = (v: unknown): v is ModelWindow => {
   const m = v as ModelWindow
   return typeof v === 'object' && v !== null && Number.isFinite(m.window) && m.window > 0 && Number.isFinite(m.limit) && m.limit > 0
+}
+
+const validCount = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
+
+function parseExits(v: unknown): ExitStats | undefined {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined
+  const e = v as Partial<ExitStats>
+  if (!validCount(e.n) || !validCount(e.resumed) || !Array.isArray(e.recent)) return undefined
+  return { n: e.n, resumed: e.resumed, recent: e.recent.filter((id): id is string => typeof id === 'string').slice(-EXIT_RECENT_MAX) }
+}
+
+/** Share of exit compactions whose session came back, once there are enough of them; undefined before that. */
+export function exitResumeRate(e: ExitStats | undefined): number | undefined {
+  return e !== undefined && e.n >= EXIT_MIN_N ? Math.min(1, e.resumed / e.n) : undefined
 }
 
 function parseModels(v: unknown): Record<string, ModelWindow> | undefined {
@@ -1639,7 +1661,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
     return deny(S().denyAskedUser, 'asked-user', node)
   }
   const usage = await usageOf($)
-  const g = gate(usage, currentThresholds(usage.window ?? REF_WINDOW, usage.limit), state.cfg.language, cold ? 'cold' : 'floor')
+  const g = gate(usage, currentThresholds(usage.window ?? REF_WINDOW, usage.limit), state.cfg.language, cold ? 'cold' : state.exitAfter ? 'exit' : 'floor')
   if (!g.ok) {
     // A cold request never asks: an unattended session must not block on a dialog.
     if (cold || g.pct === undefined || input.user_requested !== true) return deny(g.reason, 'gate', node, g.pct)
@@ -1677,7 +1699,7 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
     sessionId: sid,
     requestedPct: g.pct,
     requestedTokens: usage.tokens,
-    confirmed: !g.ok || cold,
+    confirmed: !g.ok || cold || state.exitAfter,
     toolCallsSince: 0,
     nextValid: true,
     langSource: merged.source,
@@ -1823,6 +1845,7 @@ async function exitCompact($: Dollar): Promise<void> {
   else {
     const after = tokensAfter !== undefined && state.window ? pctOf({ tokens: tokensAfter, window: state.window, limit: state.limit }) : pctOf({ ...(await $.session.usage()).context, limit: state.limit })
     await noteCompaction($)
+    await noteExit($, await $.session.id())
     await logLine($, { result: 'exit:direct', beforePct: before, afterPct: after })
     $.ui.toast(S().toastDone(String(before ?? '?'), String(after ?? '?')))
   }
@@ -1838,6 +1861,30 @@ function runExit($: Dollar): void {
       await $.command.run({ command: 'exit' })
     })().catch(() => $.ui.toast(S().exitFailed))
   })
+}
+
+/** An exit compaction finished: count the session once and remember its id until it resumes. */
+async function noteExit($: Dollar, sid: string): Promise<void> {
+  const bump = (p: Profile) => {
+    const e = (p.exits ??= { n: 0, resumed: 0, recent: [] })
+    if (!e.recent.includes(sid)) e.n++
+    e.recent = [...e.recent.filter(id => id !== sid), sid].slice(-EXIT_RECENT_MAX)
+  }
+  bump(state.profile)
+  await saveProfile($, bump)
+}
+
+/** A session start whose id an exit compaction left behind is that session resumed (`--resume` keeps the id). */
+async function noteResume($: Dollar): Promise<void> {
+  const sid = await $.session.id()
+  if (!state.profile.exits?.recent.includes(sid)) return
+  const bump = (p: Profile) => {
+    if (p.exits === undefined || !p.exits.recent.includes(sid)) return
+    p.exits.resumed++
+    p.exits.recent = p.exits.recent.filter(id => id !== sid)
+  }
+  bump(state.profile)
+  await saveProfile($, bump)
 }
 
 /** A compaction happened: count it for every loaded skill and snapshot their refs for miss learning. */
@@ -1997,8 +2044,10 @@ async function runCompact($: Dollar): Promise<void> {
     state.checkedAt.clear()
     $.ui.toast(S().toastDone(String(before ?? '?'), String(after ?? '?')))
     // Before an exit the handoff's next step waits in the summary for the resume.
-    if (state.exitAfter) runExit($)
-    else sendContinuation($, p, before ?? p.requestedPct, after, sk.text)
+    if (state.exitAfter) {
+      await noteExit($, p.sessionId)
+      runExit($)
+    } else sendContinuation($, p, before ?? p.requestedPct, after, sk.text)
   } catch (err) {
     await logLine($, { node: p.h.node, pct: p.requestedPct, result: 'error', reason: errText(err) })
   } finally {
@@ -2372,7 +2421,7 @@ async function exitGate($: Dollar): Promise<number | undefined> {
   if ((await $.env.get('DISABLE_COMPACT')) === '1') return undefined
   const u = await usageOf($)
   if (u.tokens === undefined || !u.window) return undefined
-  const g = gate(u, currentThresholds(u.window, u.limit), state.cfg.language)
+  const g = gate(u, currentThresholds(u.window, u.limit), state.cfg.language, 'exit')
   return g.ok ? g.pct : undefined
 }
 
@@ -2384,6 +2433,7 @@ export const register: Register = (on, options) => {
     resetConversation()
     state.cwd = e.cwd
     state.profile = await loadProfile($)
+    await noteResume($).catch(() => {})
     const stale = deprecatedKeys(options as Record<string, unknown> | undefined)
     if (stale.length > 0) await logLine($, { result: 'deprecated', reason: stale.join(',') })
     // So the first description already carries the compaction window /context shows.

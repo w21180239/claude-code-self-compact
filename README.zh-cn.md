@@ -110,7 +110,7 @@ claude plugin install self-compact@claude-code-self-compact
 
 `autoNodes` 同时关闭这三项；`turnEndCheck` 只关闭回合末自检。压缩之后一律续接：除退出前的那次以外，每次成功压缩都会发送续接 prompt。
 
-**`/exit` 时压缩。** 输入 `/exit`（或 `/quit`）表示你之后还会回到这个会话。上下文已过回本线时，插件先拦下退出，让 Claude 调用 `compact_now`，写好给 resume 用的交接单（没做完的工作写进 `pending`，`next` 写回来时怎么接着做），压缩结束后再执行 `/exit`。如果 Claude skip（它可能把之前的「先别压缩」排在插件请求之前）或调用被拒绝，插件会用通用的 resume 摘要指令照样压缩，因为 `/exit` 本身是你的操作。之后 `claude --resume` 从压缩后的小摘要开始。直接关窗口或按 Ctrl+C/Ctrl+D 会立即退出，不受影响。等待期间再输一次 `/exit` 立即退出；按 Esc 或输入新消息则取消退出。压缩失败时照样退出。日志依次记 `exit-check`，然后是 `exit:compacting` 或 `exit:declined` + `exit:direct`、`exit:aborted`、`exit:cancelled`、`exit:forced`、`exit:failed`，最后是 `exit`。`exitCompact` 可关闭。
+**`/exit` 时压缩。** 输入 `/exit`（或 `/quit`）表示你之后还会回到这个会话。上下文已过回本线时，插件先拦下退出，让 Claude 调用 `compact_now`，写好给 resume 用的交接单（没做完的工作写进 `pending`，`next` 写回来时怎么接着做），压缩结束后再执行 `/exit`。如果 Claude skip（它可能把之前的「先别压缩」排在插件请求之前）或调用被拒绝，插件会用通用的 resume 摘要指令照样压缩，因为 `/exit` 本身是你的操作。之后 `claude --resume` 从压缩后的小摘要开始。直接关窗口或按 Ctrl+C/Ctrl+D 会立即退出，不受影响。等待期间再输一次 `/exit` 立即退出；按 Esc 或输入新消息则取消退出。压缩失败时照样退出。日志依次记 `exit-check`，然后是 `exit:compacting` 或 `exit:declined` + `exit:direct`、`exit:aborted`、`exit:cancelled`、`exit:forced`、`exit:failed`，最后是 `exit`。`exitCompact` 可关闭。累计 10 次退出后，这条线随退出过的会话实际回来的频率移动：按 resume 率给冷启动回本点 `C(floorCalls + 20)` 加权，所以总会 resume 的会话在更小的上下文就拦下退出，从不 resume 的会话直接退出。在此之前取下限。
 
 ## 交接单保留什么
 
@@ -177,7 +177,7 @@ P 的来源：每次压缩后的第一个主轮请求是压后大小的真实测
 
 - `<session-id>/handoff-<n>.md`：渲染后的交接单，加上你最初的需求和最近 5 条真实消息。
 - `<session-id>/intent.md`：你在本会话的第一条消息，上限 1,500 字符。
-- `profile.json`：学到的压后大小 P，以及按 skill 记录的 `skills: { <name>: { compactions, refMisses } }`；P 按项目（以 cwd 绝对路径为键）和全局各一份，附样本数；以及 `models: { <模型 id>: { window, limit } }`，每个模型上次见到的窗口和压缩上限，用来给会话的第一份工具描述定基准。
+- `profile.json`：学到的压后大小 P，以及按 skill 记录的 `skills: { <name>: { compactions, refMisses } }`；P 按项目（以 cwd 绝对路径为键）和全局各一份，附样本数；以及 `exits: { n, resumed, recent }`，退出压缩的次数、其中会话回来过的次数，以及仍在等 resume 的最近 50 个会话 id（用同一个会话 id 执行 `--resume` 即计入）；以及 `models: { <模型 id>: { window, limit } }`，每个模型上次见到的窗口和压缩上限，用来给会话的第一份工具描述定基准。
 - `log.jsonl`：每次请求一行 JSON，字段有 `ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`）、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`、`langSource`（对话语言的来源：`tool`、`inherited`、`detected` 或 `none`；在 `queued` 和 `done` 上）、`expected`、`got` 和 `nth`（在 `lang-drift` 上：对话语言类别、压缩后前 3 条助手回复之一的类别，以及是第几条）、`beforePct`、`afterPct`、`durationMs`、`pSample`（压后实测大小）、`p`（当时采用的 P）。`done` 和 `preempted` 行可带 `skills`（`{ hot, done, inlinedK, listed }`：热和已完成的 skill 名、内联的千 token 数、只列路径的参考文件数）；`skill-ref-miss` 和 `skill-ref-reread` 带 `skill` 和 `path`。
 
 数据不会离开你的机器。插件不发起网络请求，也没有依赖。压缩本身用的是 Claude Code 自带的 `$.session.compact`，所以摘要由你这次会话所用的同一个模型和账号生成。交接文件里是你在对话中的原话，想删随时可以删这个目录。

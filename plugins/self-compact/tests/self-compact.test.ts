@@ -7,6 +7,7 @@ import {
   learnP,
   pickP,
   parseProfile,
+  exitResumeRate,
   saveProfile,
   deprecatedKeys,
   thresholds,
@@ -3569,4 +3570,173 @@ test('exit: a compaction that keeps failing gives up and exits, with no wait for
   expect(w.compactCalls.length).toBe(6)
   expect(w.exits).toEqual(['plugin'])
   expect(w.log().map(l => l.result)).toContain('failed')
+})
+// ---- exit tier, weighted by the learned resume rate ----
+// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119.2k.
+
+type ExitsFile = { n: number; resumed: number; recent: string[] }
+const savedExits = (w: W) => (JSON.parse(w.files.get(`${ROOT}/profile.json`) ?? '{}') as { exits?: ExitsFile }).exits
+
+/** An engine at `tokens` with exit stats already in profile.json; /exit sent, then `advance(0)` lets the hold land. */
+async function exitAt($: Dollar, on: On, tokens: number, exits?: ExitsFile) {
+  const w = exitEngine(on, { tokens, window: 1_000_000 })
+  if (exits !== undefined) w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
+  await start($)
+  const r = await slashExit($)
+  await w.clock.advance(0)
+  return { ...w, r }
+}
+
+test('exitResumeRate: unknown below 10 exits, resumed / n after, capped at 1', () => {
+  expect(exitResumeRate(undefined)).toBeUndefined()
+  expect(exitResumeRate({ n: 9, resumed: 9, recent: [] })).toBeUndefined()
+  expect(exitResumeRate({ n: 10, resumed: 5, recent: [] })).toBe(0.5)
+  expect(exitResumeRate({ n: 10, resumed: 0, recent: [] })).toBe(0)
+  expect(exitResumeRate({ n: 10, resumed: 12, recent: [] })).toBe(1)
+})
+
+test('thresholds: the exit tier is the floor without a resume rate, and 0.5 or 1 weigh the cold break-even', () => {
+  const t = thresholds(103_000, 1_000_000, DEFAULTS)
+  expect(t.exit).toBe(t.floor)
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0.5).exit).toBe(callsToTokens(20, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(callsToTokens(40, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(t.cold)
+  // Never resumed: two calls of payback, so the tier runs up to urgent.
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0).exit).toBe(t.urgent)
+})
+
+test('exit gate: with no exit data it is the floor', async ($, on) => {
+  const below = await exitAt($, on, 149_000)
+  expect(below.exits).toEqual(['composer'])
+  expect(below.submits).toEqual([])
+})
+
+test('exit gate: with no exit data, at the floor it holds the exit', async ($, on) => {
+  const w = await exitAt($, on, 150_000)
+  expect(w.exits).toEqual([])
+  expect(w.r.text).toContain('Compacting before exit')
+})
+
+test('exit gate: fewer than 10 exits on record still reads as the floor', async ($, on) => {
+  const w = await exitAt($, on, 130_000, { n: 9, resumed: 9, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit gate: n >= 10 and r = 1 uses the cold tier, and compact_now passes at that tier', async ($, on) => {
+  const w = await exitAt($, on, 125_000, { n: 10, resumed: 10, recent: [] })
+  expect(w.exits).toEqual([])
+  expect(w.r.text).toContain('Compacting before exit')
+  await w.clock.advance(0)
+  await turnStart($, 'x1')
+  const r = await call($, HANDOFF)
+  expect(r.deny).toBeUndefined()
+  expect(w.handoffs().length).toBe(1)
+  await turnComplete($, 'x1')
+  await w.clock.advance(1_500)
+  // Below the floor, the queued compaction still runs: it is not taken for preempted.
+  expect(w.compactCalls.length).toBe(1)
+  await w.clock.advance(0)
+  expect(w.exits).toEqual(['plugin'])
+  expect(w.log().map(l => l.result)).toContain('done')
+})
+
+test('exit gate: n >= 10 and r = 1 lets a context just under the cold tier leave', async ($, on) => {
+  const w = await exitAt($, on, 118_000, { n: 10, resumed: 10, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit gate: sessions that never resume raise the tier, so the exit leaves', async ($, on) => {
+  const w = await exitAt($, on, 200_000, { n: 10, resumed: 0, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit compaction (queued) counts once and remembers the session id', async ($, on) => {
+  const w = await exitCheck($, on)
+  await call($, HANDOFF)
+  await turnComplete($, 'x1')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+})
+
+test('exit compaction (generic fallback) counts too, and a second exit of the same session does not recount', async ($, on) => {
+  const w = await exitCheck($, on)
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+  w.usage.tokens = 200_000
+  await slashExit($)
+  await w.clock.advance(0)
+  await turnStart($, 'x2')
+  await turnComplete($, 'x2', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(w.compactCalls.length).toBe(2)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+})
+
+test('exit compaction: a failed or aborted one is not counted', async ($, on) => {
+  const w = await exitCheck($, on)
+  w.compactPlan.splice(0, 1, 'abort')
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toBeUndefined()
+})
+
+test('exit compaction: recent keeps the latest 50 ids', async ($, on) => {
+  const ids = Array.from({ length: 50 }, (_, i) => `old${i}`)
+  const w = exitEngine(on, { tokens: 200_000, window: 1_000_000 })
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 50, resumed: 50, recent: ids } }))
+  await start($)
+  await slashExit($)
+  await w.clock.advance(0)
+  await turnStart($, 'x1')
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  const e = savedExits(w) as ExitsFile
+  expect(e.n).toBe(51)
+  expect(e.recent.length).toBe(50)
+  expect(e.recent[0]).toBe('old1')
+  expect(e.recent.at(-1)).toBe('sess1')
+})
+
+test('session start: a session id left by an exit compaction counts as resumed and leaves recent', async ($, on) => {
+  const w = engine(on)
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 3, resumed: 1, recent: ['other', 'sess1'] } }))
+  await start($)
+  expect(savedExits(w)).toEqual({ n: 3, resumed: 2, recent: ['other'] })
+})
+
+test('session start: an id not in recent changes nothing', async ($, on) => {
+  const w = engine(on)
+  const exits = { n: 3, resumed: 1, recent: ['other'] }
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
+  await start($)
+  expect(savedExits(w)).toEqual(exits)
+})
+
+test('session start: the resume that lifts n to 10 feeds the same session\'s exit gate', async ($, on) => {
+  const w = exitEngine(on, { tokens: 125_000, window: 1_000_000 })
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 10, resumed: 9, recent: ['sess1'] } }))
+  await start($)
+  expect(savedExits(w)).toEqual({ n: 10, resumed: 10, recent: [] })
+  await slashExit($)
+  await w.clock.advance(0)
+  expect(w.exits).toEqual([])
+})
+
+test('parseProfile: a malformed exits key is dropped, a valid one kept', () => {
+  const parse = (exits: unknown) => parseProfile(JSON.stringify({ byProject: {}, exits })).exits
+  expect(parse('x')).toBeUndefined()
+  expect(parse([1])).toBeUndefined()
+  expect(parse({ n: 'a', resumed: 0, recent: [] })).toBeUndefined()
+  expect(parse({ n: -1, resumed: 0, recent: [] })).toBeUndefined()
+  expect(parse({ n: 3, resumed: null, recent: [] })).toBeUndefined()
+  expect(parse({ n: 3, resumed: 1, recent: 'a' })).toBeUndefined()
+  expect(parse({ n: 3, resumed: 1, recent: ['a', 5, 'b'] })).toEqual({ n: 3, resumed: 1, recent: ['a', 'b'] })
+  const many = Array.from({ length: 60 }, (_, i) => `s${i}`)
+  expect(parse({ n: 60, resumed: 2, recent: many })?.recent).toEqual(many.slice(10))
 })
