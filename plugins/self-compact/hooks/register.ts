@@ -13,6 +13,7 @@ export type Config = {
   autoNodes: boolean
   turnEndCheck: boolean
   exitCompact: boolean
+  idleColdGate: boolean
   language: Lang
   hotWindow: number
   refInlineK: number
@@ -32,6 +33,7 @@ export const DEFAULTS: Config = {
   autoNodes: true,
   turnEndCheck: true,
   exitCompact: true,
+  idleColdGate: true,
   language: 'en',
   hotWindow: 20,
   refInlineK: 2,
@@ -618,6 +620,7 @@ export function configFrom(options: Record<string, unknown> | undefined): Config
     autoNodes: flag(o.autoNodes),
     turnEndCheck: flag(o.turnEndCheck),
     exitCompact: flag(o.exitCompact),
+    idleColdGate: flag(o.idleColdGate),
     language: o.language === 'zh' ? 'zh' : 'en',
     hotWindow: Math.max(1, Math.round(num(o.hotWindow, DEFAULTS.hotWindow))),
     refInlineK: Math.max(0, num(o.refInlineK, DEFAULTS.refInlineK)),
@@ -1430,6 +1433,7 @@ type LogLine = {
   langSource?: string
   trigger?: string
   injected?: boolean
+  skipped?: boolean
   nth?: number
   expected?: string
   got?: string
@@ -1711,6 +1715,19 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   $.ui.status(S().statusQueued(v.h.node))
   await logLine($, { node: v.h.node, pct: g.pct, result: 'queued', langSource: merged.source, cold: cold || undefined })
   return { result: S().queued(g.pct) }
+}
+
+/** Reason and percent when the main context is below the cold tier; undefined at or above it, or when usage cannot be read (fail open). */
+async function belowColdTier($: Dollar): Promise<{ reason: string; pct?: number } | undefined> {
+  try {
+    const u = await usageOf($)
+    if (u.tokens === undefined || !u.window) return undefined
+    const t = currentThresholds(u.window, u.limit)
+    if (u.tokens >= t.cold) return undefined
+    return { reason: `idle compaction below the cold tier (${k(u.tokens)} < ${k(t.cold)})`, pct: pctOf(u) }
+  } catch {
+    return undefined
+  }
 }
 
 /** Instructions for a main compaction the plugin did not start; built from what the plugin already holds. */
@@ -2659,6 +2676,14 @@ export const register: Register = (on, options) => {
   // Auto-compact and /compact shrink the context too; a pre-compaction step total would reopen the gate.
   on('session.compact', async ($, e, next) => {
     let ev = e
+    // The engine's idle compaction fires ~54 min after the last answer, just before the 1h cache TTL, as `auto`. Below the cold tier the context after compaction is still ~P, so it costs more than it saves. Threshold auto-compact sits far above the cold tier (capped by urgent), so it is never skipped.
+    if (e.agentId === undefined && e.trigger === 'auto' && state.cfg.idleColdGate) {
+      const skipped = await belowColdTier($)
+      if (skipped !== undefined) {
+        await logLine($, { result: 'external', trigger: e.trigger, injected: false, skipped: true, pct: skipped.pct })
+        return { skip: skipped.reason }
+      }
+    }
     // 112 of 391 main compactions were idle or auto with no instructions, so nothing steered the summary. Typed `/compact <text>` stays.
     if (e.agentId === undefined && e.trigger !== 'plugin') {
       let injected: string | undefined

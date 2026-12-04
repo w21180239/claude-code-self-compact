@@ -103,6 +103,12 @@
       "title": "Compact on /exit",
       "description": "When you leave with /exit and the context is past the break-even line, Claude writes a handoff and compacts first, then the session exits, so a later resume starts small. Closing the window or Ctrl+C exits as usual",
       "default": true
+    },
+    "idleColdGate": {
+      "type": "boolean",
+      "title": "Skip idle compaction below the cold tier",
+      "description": "Skip the engine's idle compaction (about 54 minutes after the last answer) while the context is below the cold tier, where compacting costs more than it saves. Threshold auto-compact, /compact and subagents are never skipped",
+      "default": true
     }
   }
 }
