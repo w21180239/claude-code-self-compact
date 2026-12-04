@@ -47,11 +47,12 @@ Claude 判断到了节点
 `tokens < floor` 时插件拒绝调用。各档都由 P（学到的压后大小）和下文成本模型的回本公式推出：
 
 - floor = `max(C(floorCalls), floorPct x window)`，默认 `floorCalls` 20、`floorPct` 0
+- cold = `C(floorCalls + 20)`，下一次请求必然缓存已冷时的下限（见成本模型）
 - node = `C(nodeCalls)`，`nodeCalls` 10
 - work = `C(workCalls)`，`workCalls` 8
 - urgent = `min(urgentK x 1k, 0.8 x limit)`，`urgentK` 350；limit 是引擎的自动压缩点（`autoCompactWindow`，未设则为窗口）。显示的百分比都按 limit 算，与 /context 和状态栏一致；floorPct 也按 limit 算
 
-floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档收拢，工具仍能打开。截顶之后每一档再抬到至少 `P + 25k`（`MIN_GAIN_K`），保证一次压缩至少释放 25k，压完不会立刻再触发某一档。低于下限拒绝，除非调用带 `user_requested: true`（用户自己要求压缩）：这时用 `$.ui.ask` 弹二选一，只有「现在压缩」放行（日志 `gate:confirmed`；其他回答记 `denied:declined` 并记下回答；ask 被拒（弹窗被关、无人可问、被其他 hook 拦下）记 `denied:ask-failed` 并记下错误，同时让模型建议用户输入 `/compact`）；下限到节点档只放行大阶段交接；节点档起任何干净节点都可压；紧急档起提醒要求在下一个安全步骤压。
+floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档收拢，工具仍能打开。截顶之后每一档再抬到至少 `P + 25k`（`MIN_GAIN_K`），保证一次压缩至少释放 25k，压完不会立刻再触发某一档。低于下限拒绝，除非调用带 `user_requested: true`（用户自己要求压缩）：这时用 `$.ui.ask` 弹二选一，只有「现在压缩」放行（日志 `gate:confirmed`；其他回答记 `denied:declined` 并记下回答；ask 被拒（弹窗被关、无人可问、被其他 hook 拦下）记 `denied:ask-failed` 并记下错误，同时让模型建议用户输入 `/compact`）；下限到节点档只放行大阶段交接；节点档起任何干净节点都可压；紧急档起提醒要求在下一个安全步骤压。带 `cold_next: true` 的调用（下一次请求在一小时之后）改按 `cold` 而非 `floor` 放行：冷启动档及以上直接通过且不弹窗，无人值守的会话不会卡在对话框上；低于它则拒绝，理由点明冷启动档（`user_requested` 不会把这个拒绝变成弹窗）。`queued` 和 `denied:*` 日志行带 `cold: true`。
 
 `tokens` 取引擎对本会话上下文的读数（`$.session.usage()`），即最新一条 assistant 消息上的 usage。Anthropic API 在流开头的 `message_start` 事件里就给出输入 token 数；部分 Anthropic 兼容网关在那里给 0，真实数字只放在结尾的 `message_delta` 里，经 OpenCode Go 接入的 DeepSeek 就是如此。引擎收到 `message_delta` 时会把修正后的 usage 写回，所以 transcript 和之后的轮次都正确；但响应仍在流式输出时发起的工具调用读到的是全 0 的快照，引擎因此不给 tokens。这时门槛退回用最近一次主轮请求的 usage 总量，插件本来就在每个 `turn.step` 读这份数据。这个总量比实时上下文落后一次请求（它的输出和工具结果），所以兜底只会偏向拒绝。usage 全为 0 的 step 不更新兜底值。主会话的任何压缩（插件自己的、auto-compact、`/compact`）都会把兜底值换成压缩结果报告的大小，没有报告就清空；会话边界也会清空，避免压缩前的旧尺寸混过门槛。
 
@@ -67,6 +68,8 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
 
+**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 105k 时，下限 `C(20)` 为 164k，冷启动档 `C(40)` 为 133k。`compact_now` 只有在 `cold_next: true` 时才使用（见门槛一节）。
+
 **学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比新学到的 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。分层和所有百分比的基准是压缩窗口，与 `/context` 一致（按模型的 `autoCompactWindow`，例如 1M 模型上的 400k）。首次渲染时它就已知：`session.start` 在注册工具前读一次 usage，与 300 ms 超时竞速，错误吞掉（describe 钩子本身从不读 usage）。这次读取没赶上时，用该模型 id 上次见到的 `{ window, limit }`（`profile.json` 的 `models`，任一步读到不同组合就刷新）顶替，只有从未见过的模型才回退到 1M 的参照窗口。之后某一步读到不同的窗口或上限（`/model` 切换、设置变更）时，描述会像学到新 P 一样失效一次。
 
 **重型环境。** 截顶前 `C(workCalls)` 不低于 `urgentK` 时，说明环境（MCP、skill）很重，压缩收益很小。插件每个会话提示 Claude 一次，建议精简 MCP 服务或 skill。
@@ -78,6 +81,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 大小 | 行为 |
 | --- | --- |
 | 低于下限 `C(floorCalls)` | 插件拒绝 |
+| 冷启动档 `C(floorCalls + 20)` 到下限 | 仅 `cold_next: true` 放行，不弹窗 |
 | 下限到节点档 `C(nodeCalls)` | 只在大阶段交接时压，且下一阶段明显够长 |
 | 节点档及以上 | 任何干净节点 |
 | 节点档及以上，之后每涨 `nudgeStepPct` | 提醒 |
@@ -187,11 +191,11 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 每次成功压缩都以续接 prompt 收尾，无论是在阶段结束时请求，还是在对话中途请求，工作总会继续；唯一的例外是退出前的那次压缩。
 
-**退出时压缩。** `/exit` 表示这个会话之后还会 resume；直接关窗口则相反，进程收到 SIGHUP 结束（`session.end` 的 reason 为 `other`）。`session.end` 给所有 hook 合计 1.5 秒，不够做一次压缩，所以插件提前一步：`command.run` 挂在 `exit` 上（别名已解析，`/quit` 也算），来自 composer 或 bridge、会话空闲、无排队请求且门槛通过时，hook 代替命令作答（不退出），并通过定时器提交一条退出自检，要求调用 `compact_now`，写好给 resume 用的交接单。压缩照常执行；本该发续接的地方，改由定时器调用 `$.command.run({ command: 'exit' })`（在回合等待的 hook 里这个调用会被拒绝），插件自己发出的 `/exit` 直接放行。自检文案直接说明 skip 也会压缩：实测中模型把之前的「先别压缩」排在一条自称代表用户的插件消息之前，这样做是对的，所以插件不去争辩。自检被拒绝、调用被 deny 或提交失败时，插件在 1.5 秒防抖后自己调用 `$.session.compact`，用通用的 resume 指令（`exitInstructions` 加语言行），然后退出：`/exit` 是用户本人的操作，和敲 `/compact` 一样。重试耗尽放弃（没有下一回合可等，重试用完即结束）、兜底压缩失败，也都会退出；在自检或压缩期间按 Esc、或输入新消息，则取消退出；再输一次 `/exit` 立即退出。Ctrl+C 和 Ctrl+D 不经过命令就结束会话，所以照常退出。`exitCompact=false` 关闭此功能。
+**退出时压缩。** `/exit` 表示这个会话之后还会 resume；直接关窗口则相反，进程收到 SIGHUP 结束（`session.end` 的 reason 为 `other`）。`session.end` 给所有 hook 合计 1.5 秒，不够做一次压缩，所以插件提前一步：`command.run` 挂在 `exit` 上（别名已解析，`/quit` 也算），来自 composer 或 bridge、会话空闲、无排队请求且门槛通过时，hook 代替命令作答（不退出），并通过定时器提交一条退出自检，要求调用 `compact_now`，写好给 resume 用的交接单。压缩照常执行；本该发续接的地方，改由定时器调用 `$.command.run({ command: 'exit' })`（在回合等待的 hook 里这个调用会被拒绝），插件自己发出的 `/exit` 直接放行。自检文案直接说明 skip 也会压缩：实测中模型把之前的「先别压缩」排在一条自称代表用户的插件消息之前，这样做是对的，所以插件不去争辩。自检被拒绝、调用被 deny 或提交失败时，插件在 1.5 秒防抖后自己调用 `$.session.compact`，用通用的 resume 指令（`exitInstructions` 加语言行），然后退出：`/exit` 是用户本人的操作，和敲 `/compact` 一样。重试耗尽放弃（没有下一回合可等，重试用完即结束）、兜底压缩失败，也都会退出；在自检或压缩期间按 Esc、或输入新消息，则取消退出；再输一次 `/exit` 立即退出。Ctrl+C 和 Ctrl+D 不经过命令就结束会话，所以照常退出。`exitCompact=false` 关闭此功能。退出门槛按“退出过的会话有多常回来”给冷启动回本点加权：阈值 `C(max(2, round(r x (floorCalls + 20))))`，r 是学到的 resume 率。`profile.json` 记 `exits: { n, resumed, recent }`：退出压缩完成时该会话计一次（`n`）并把 id 推入 `recent`（最近 50 个）；`session.start` 的会话 id 在 `recent` 里（`--resume` 沿用原 id）则 `resumed` 加一并移除该 id。累计 10 次退出起 r = `resumed / n`，之前门槛就是下限，所以有数据前行为不变。退出检查期间，`compact_now` 按同一档放行。
 
 ## 数据
 
-`~/.claude/self-compact/<session-id>/handoff-<n>.md`、`~/.claude/self-compact/<session-id>/intent.md`、`~/.claude/self-compact/profile.json` 和 `~/.claude/self-compact/log.jsonl`。`profile.json` 存学到的压后大小 P，按项目（以 cwd 绝对路径为键）和全局各一份，另有 `skills`：按 skill 名记录加载它的压缩次数和漏读次数；`log.jsonl` 的行可带 `pSample` 和 `p`，`result` 还有 `p-sample`、`deprecated`、`tool-describe`。mods 不能 import `node:fs`，文件通过引擎的 `$.fs` 读写。数据不离开本机，插件不发起网络请求。
+`~/.claude/self-compact/<session-id>/handoff-<n>.md`、`~/.claude/self-compact/<session-id>/intent.md`、`~/.claude/self-compact/profile.json` 和 `~/.claude/self-compact/log.jsonl`。`profile.json` 存学到的压后大小 P，按项目（以 cwd 绝对路径为键）和全局各一份，另有 `exits`（退出压缩的 resume 统计，见退出时压缩一节）和 `skills`：按 skill 名记录加载它的压缩次数和漏读次数；`log.jsonl` 的行可带 `pSample` 和 `p`，`result` 还有 `p-sample`、`deprecated`、`tool-describe`。mods 不能 import `node:fs`，文件通过引擎的 `$.fs` 读写。数据不离开本机，插件不发起网络请求。
 
 超过约 2 MB 时，`log.jsonl` 会移到 `log.1.jsonl`，另起新文件；读不出来的日志原样保留，不会被覆盖。
 

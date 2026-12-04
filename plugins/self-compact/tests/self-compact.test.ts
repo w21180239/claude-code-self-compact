@@ -7,6 +7,7 @@ import {
   learnP,
   pickP,
   parseProfile,
+  exitResumeRate,
   saveProfile,
   deprecatedKeys,
   thresholds,
@@ -88,6 +89,24 @@ test('callsToTokens: P=87k matches the spec table', () => {
   expect(Math.round(callsToTokens(20, 87_000, 105_000) / 1000)).toBe(147)
   expect(Math.round(callsToTokens(10, 87_000, 105_000) / 1000)).toBe(213)
   expect(Math.round(callsToTokens(8, 87_000, 105_000) / 1000)).toBe(249)
+})
+
+test('thresholds: the cold tier is the break-even of floorCalls + 20 calls', () => {
+  // P = 103k, F = 105k: C(20) = 163.7k, C(40) = (1.05M + 40 * 103k) / 39 = 132.6k.
+  const t = thresholds(103_000, 1_000_000, DEFAULTS)
+  expect(Math.round(t.floor / 1000)).toBe(164)
+  expect(t.cold).toBe(callsToTokens(40, 103_000, 105_000))
+  expect(Math.round(t.cold / 1000)).toBe(133)
+  // floorCalls moves it: C(30 + 20), with a dearer compaction so the p + 25k raise stays out of the way.
+  const dear = { ...DEFAULTS, floorCalls: 30, compactCostK: 300 }
+  expect(thresholds(103_000, 1_000_000, dear).cold).toBe(callsToTokens(50, 103_000, 300_000))
+})
+
+test('thresholds: the cold tier is capped at urgent and raised to p + 25k', () => {
+  const small = thresholds(87_000, 200_000, { ...DEFAULTS, compactCostK: 300 })
+  expect(small.urgent).toBe(160_000)
+  expect(small.cold).toBe(160_000)
+  expect(thresholds(100_000, 1_000_000, { ...DEFAULTS, compactCostK: 50 }).cold).toBe(125_000)
 })
 
 test('thresholds: 1M window, P=87k', () => {
@@ -528,6 +547,60 @@ testZh('tool: below floor without user_requested never asks', async ($, on) => {
   const r = await call($, HANDOFF)
   expect(r.deny).toContain('15%')
   expect(asked.length).toBe(0)
+})
+
+// ---- cold_next ----
+// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119k.
+
+test('tool: cold_next between the cold tier and the floor queues with no dialog', async ($, on) => {
+  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
+  w.ask.answer = 'Compact now'
+  await start($)
+  const denied = await call($, HANDOFF)
+  expect(denied.deny).toContain('150k')
+  const r = await call($, { ...HANDOFF, cold_next: true })
+  expect(r.deny).toBeUndefined()
+  expect(w.ask.calls.length).toBe(0)
+  expect(w.handoffs().length).toBe(1)
+  expect(w.log().at(-1)).toMatchObject({ result: 'queued', cold: true })
+})
+
+test('tool: cold_next below the cold tier is denied naming the cold tier, even when user_requested', async ($, on) => {
+  const w = engine(on, { tokens: 110_000, window: 1_000_000 })
+  w.ask.answer = 'Compact now'
+  await start($)
+  const r = await call($, { ...HANDOFF, cold_next: true, user_requested: true })
+  expect(r.deny).toContain('cold-tier threshold')
+  expect(r.deny).toContain('119k')
+  expect(w.ask.calls.length).toBe(0)
+  expect(w.handoffs()).toEqual([])
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', cold: true })
+})
+
+test('tool: only cold_next === true selects the cold tier', async ($, on) => {
+  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
+  await start($)
+  for (const v of ['true', 1, false]) expect((await call($, { ...HANDOFF, cold_next: v })).deny).toContain('150k')
+  expect(w.handoffs()).toEqual([])
+})
+
+testZh('tool: cold_next below the cold tier reads in Chinese', async ($, on) => {
+  engine(on, { tokens: 110_000, window: 1_000_000 })
+  await start($)
+  const r = await call($, { ...HANDOFF, cold_next: true })
+  expect(r.deny).toContain('冷启动门槛')
+})
+
+test('tool description names cold_next and its floor', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  expect(w.registered[0].description).toContain('cold_next=true (next request >1h away): floor 119k (12%)')
+})
+
+testZh('tool description (zh) names cold_next and its floor', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  expect(w.registered[0].description).toContain('cold_next=true（下次请求在 1 小时后）：下限 119k（12%）')
 })
 
 testZh('tool: missing usage denies without throwing', async ($, on) => {
@@ -1318,7 +1391,7 @@ testZh('tool description (zh): short, with tiers, nodes, anti-nodes and the end-
   const w = engine(on)
   await start($)
   const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(680)
+  expect(d.length).toBeLessThanOrEqual(710)
   for (const s of ['150k（15%）', '217k（22%）', '350k（35%）', '好节点', '反节点', '标出节点', '不要再调用']) expect(d).toContain(s)
 })
 
@@ -1394,7 +1467,7 @@ test('tool description (en): short with tiers, nodes, anti-nodes and end-the-tur
   const w = engine(on)
   await start($)
   const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(800)
+  expect(d.length).toBeLessThanOrEqual(860)
   for (const s of ['150k (15%)', '217k (22%)', '350k (35%)', 'Good nodes', 'Anti-nodes', 'flags nodes', 'end the turn now', 'call no more tools']) {
     expect(d).toContain(s)
   }
@@ -1944,7 +2017,7 @@ test('tool description: tiers come from config', { options: { floorPct: 20 } }, 
   expect(d).toContain('<200k (20%) denied')
   expect(d).toContain('200k (20%)-217k (22%)')
   expect(d).not.toContain('15%')
-  expect(d.length).toBeLessThanOrEqual(800)
+  expect(d.length).toBeLessThanOrEqual(860)
 })
 
 test('tool description (zh): tiers come from config', { options: { language: 'zh', floorPct: 20, urgentK: 300 } }, async ($, on) => {
@@ -3013,6 +3086,16 @@ test('compact_now: the schema describes keep_skills and drop_skills in both lang
   expect(STRINGS.zh.drop_skills).not.toBe(STRINGS.en.drop_skills)
 })
 
+test('compact_now: the schema has an optional boolean cold_next, described in both languages', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  const schema = (w.registered[0] as unknown as { inputSchema: { required: string[]; properties: Record<string, { description: string; type: string }> } }).inputSchema
+  expect(schema.properties.cold_next.type).toBe('boolean')
+  expect(schema.properties.cold_next.description).toBe(STRINGS.en.cold_next)
+  expect(schema.required).not.toContain('cold_next')
+  expect(STRINGS.zh.cold_next).not.toBe(STRINGS.en.cold_next)
+})
+
 const skillCall = ($: Dollar, skill: string) => $.tool.call({ tool: 'Skill', skill } as never)
 const readFile = ($: Dollar, file_path: string, extra: Record<string, unknown> = {}) => $.tool.call({ tool: 'Read', file_path, ...extra } as never)
 
@@ -3487,4 +3570,173 @@ test('exit: a compaction that keeps failing gives up and exits, with no wait for
   expect(w.compactCalls.length).toBe(6)
   expect(w.exits).toEqual(['plugin'])
   expect(w.log().map(l => l.result)).toContain('failed')
+})
+// ---- exit tier, weighted by the learned resume rate ----
+// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119.2k.
+
+type ExitsFile = { n: number; resumed: number; recent: string[] }
+const savedExits = (w: W) => (JSON.parse(w.files.get(`${ROOT}/profile.json`) ?? '{}') as { exits?: ExitsFile }).exits
+
+/** An engine at `tokens` with exit stats already in profile.json; /exit sent, then `advance(0)` lets the hold land. */
+async function exitAt($: Dollar, on: On, tokens: number, exits?: ExitsFile) {
+  const w = exitEngine(on, { tokens, window: 1_000_000 })
+  if (exits !== undefined) w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
+  await start($)
+  const r = await slashExit($)
+  await w.clock.advance(0)
+  return { ...w, r }
+}
+
+test('exitResumeRate: unknown below 10 exits, resumed / n after, capped at 1', () => {
+  expect(exitResumeRate(undefined)).toBeUndefined()
+  expect(exitResumeRate({ n: 9, resumed: 9, recent: [] })).toBeUndefined()
+  expect(exitResumeRate({ n: 10, resumed: 5, recent: [] })).toBe(0.5)
+  expect(exitResumeRate({ n: 10, resumed: 0, recent: [] })).toBe(0)
+  expect(exitResumeRate({ n: 10, resumed: 12, recent: [] })).toBe(1)
+})
+
+test('thresholds: the exit tier is the floor without a resume rate, and 0.5 or 1 weigh the cold break-even', () => {
+  const t = thresholds(103_000, 1_000_000, DEFAULTS)
+  expect(t.exit).toBe(t.floor)
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0.5).exit).toBe(callsToTokens(20, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(callsToTokens(40, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(t.cold)
+  // Never resumed: two calls of payback, so the tier runs up to urgent.
+  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0).exit).toBe(t.urgent)
+})
+
+test('exit gate: with no exit data it is the floor', async ($, on) => {
+  const below = await exitAt($, on, 149_000)
+  expect(below.exits).toEqual(['composer'])
+  expect(below.submits).toEqual([])
+})
+
+test('exit gate: with no exit data, at the floor it holds the exit', async ($, on) => {
+  const w = await exitAt($, on, 150_000)
+  expect(w.exits).toEqual([])
+  expect(w.r.text).toContain('Compacting before exit')
+})
+
+test('exit gate: fewer than 10 exits on record still reads as the floor', async ($, on) => {
+  const w = await exitAt($, on, 130_000, { n: 9, resumed: 9, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit gate: n >= 10 and r = 1 uses the cold tier, and compact_now passes at that tier', async ($, on) => {
+  const w = await exitAt($, on, 125_000, { n: 10, resumed: 10, recent: [] })
+  expect(w.exits).toEqual([])
+  expect(w.r.text).toContain('Compacting before exit')
+  await w.clock.advance(0)
+  await turnStart($, 'x1')
+  const r = await call($, HANDOFF)
+  expect(r.deny).toBeUndefined()
+  expect(w.handoffs().length).toBe(1)
+  await turnComplete($, 'x1')
+  await w.clock.advance(1_500)
+  // Below the floor, the queued compaction still runs: it is not taken for preempted.
+  expect(w.compactCalls.length).toBe(1)
+  await w.clock.advance(0)
+  expect(w.exits).toEqual(['plugin'])
+  expect(w.log().map(l => l.result)).toContain('done')
+})
+
+test('exit gate: n >= 10 and r = 1 lets a context just under the cold tier leave', async ($, on) => {
+  const w = await exitAt($, on, 118_000, { n: 10, resumed: 10, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit gate: sessions that never resume raise the tier, so the exit leaves', async ($, on) => {
+  const w = await exitAt($, on, 200_000, { n: 10, resumed: 0, recent: [] })
+  expect(w.exits).toEqual(['composer'])
+})
+
+test('exit compaction (queued) counts once and remembers the session id', async ($, on) => {
+  const w = await exitCheck($, on)
+  await call($, HANDOFF)
+  await turnComplete($, 'x1')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+})
+
+test('exit compaction (generic fallback) counts too, and a second exit of the same session does not recount', async ($, on) => {
+  const w = await exitCheck($, on)
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+  w.usage.tokens = 200_000
+  await slashExit($)
+  await w.clock.advance(0)
+  await turnStart($, 'x2')
+  await turnComplete($, 'x2', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(w.compactCalls.length).toBe(2)
+  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+})
+
+test('exit compaction: a failed or aborted one is not counted', async ($, on) => {
+  const w = await exitCheck($, on)
+  w.compactPlan.splice(0, 1, 'abort')
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  expect(savedExits(w)).toBeUndefined()
+})
+
+test('exit compaction: recent keeps the latest 50 ids', async ($, on) => {
+  const ids = Array.from({ length: 50 }, (_, i) => `old${i}`)
+  const w = exitEngine(on, { tokens: 200_000, window: 1_000_000 })
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 50, resumed: 50, recent: ids } }))
+  await start($)
+  await slashExit($)
+  await w.clock.advance(0)
+  await turnStart($, 'x1')
+  await turnComplete($, 'x1', false, 'skip: mid review')
+  await w.clock.advance(1_500)
+  await w.clock.advance(0)
+  const e = savedExits(w) as ExitsFile
+  expect(e.n).toBe(51)
+  expect(e.recent.length).toBe(50)
+  expect(e.recent[0]).toBe('old1')
+  expect(e.recent.at(-1)).toBe('sess1')
+})
+
+test('session start: a session id left by an exit compaction counts as resumed and leaves recent', async ($, on) => {
+  const w = engine(on)
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 3, resumed: 1, recent: ['other', 'sess1'] } }))
+  await start($)
+  expect(savedExits(w)).toEqual({ n: 3, resumed: 2, recent: ['other'] })
+})
+
+test('session start: an id not in recent changes nothing', async ($, on) => {
+  const w = engine(on)
+  const exits = { n: 3, resumed: 1, recent: ['other'] }
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
+  await start($)
+  expect(savedExits(w)).toEqual(exits)
+})
+
+test('session start: the resume that lifts n to 10 feeds the same session\'s exit gate', async ($, on) => {
+  const w = exitEngine(on, { tokens: 125_000, window: 1_000_000 })
+  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 10, resumed: 9, recent: ['sess1'] } }))
+  await start($)
+  expect(savedExits(w)).toEqual({ n: 10, resumed: 10, recent: [] })
+  await slashExit($)
+  await w.clock.advance(0)
+  expect(w.exits).toEqual([])
+})
+
+test('parseProfile: a malformed exits key is dropped, a valid one kept', () => {
+  const parse = (exits: unknown) => parseProfile(JSON.stringify({ byProject: {}, exits })).exits
+  expect(parse('x')).toBeUndefined()
+  expect(parse([1])).toBeUndefined()
+  expect(parse({ n: 'a', resumed: 0, recent: [] })).toBeUndefined()
+  expect(parse({ n: -1, resumed: 0, recent: [] })).toBeUndefined()
+  expect(parse({ n: 3, resumed: null, recent: [] })).toBeUndefined()
+  expect(parse({ n: 3, resumed: 1, recent: 'a' })).toBeUndefined()
+  expect(parse({ n: 3, resumed: 1, recent: ['a', 5, 'b'] })).toEqual({ n: 3, resumed: 1, recent: ['a', 'b'] })
+  const many = Array.from({ length: 60 }, (_, i) => `s${i}`)
+  expect(parse({ n: 60, resumed: 2, recent: many })?.recent).toEqual(many.slice(10))
 })
