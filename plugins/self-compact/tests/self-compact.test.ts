@@ -687,7 +687,7 @@ test('buildFallbackInstructions: stays within INSTRUCTIONS_CAP, the request goes
 
 const COMPACT_MSGS = [{ role: 'user', text: 'x', toolUses: [] }]
 
-testZh('session.compact: an idle or auto compaction with no instructions gets the fallback', async ($, on) => {
+test('session.compact: an idle or auto compaction with no instructions gets the fallback', { options: { language: 'zh', idleColdGate: false } }, async ($, on) => {
   const w = engine(on, { window: 1_000_000 })
   await start($)
   await modelStep($, w, 65_000)
@@ -711,6 +711,7 @@ testZh('session.compact: the fallback carries the request and the previous hando
   const w = await queued($, on)
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
+  w.usage.tokens = 200_000
   await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
   const t = w.compactCalls[1]
   expect(t).toContain('不是在任务节点上发起的')
@@ -741,6 +742,73 @@ test('session.compact: with no data root the fallback still runs, without the re
   await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
   expect(w.compactCalls.length).toBe(1)
   expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
+})
+
+// Default P is 90k, so the cold tier is C(40) = 119k on a 1M window.
+const externalRows = (w: ReturnType<typeof engine>) =>
+  w.log().filter(l => l.result === 'external') as unknown as { trigger: string; injected: boolean; skipped?: boolean; pct?: number }[]
+
+test('session.compact: an idle auto compaction below the cold tier is skipped and logged', async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(typeof r.skip).toBe('string')
+  expect(w.compactCalls.length).toBe(0)
+  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped, l.pct])).toEqual([['auto', false, true, 10]])
+})
+
+test('session.compact: an auto compaction at or above the cold tier runs with the fallback', async ($, on) => {
+  const w = engine(on, { tokens: 130_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
+  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped])).toEqual([['auto', true, undefined]])
+})
+
+test('session.compact: manual, plugin, precompute and subagent compactions below the cold tier are not skipped', async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
+  await start($)
+  for (const extra of [{ trigger: 'manual' }, { trigger: 'plugin' }, { trigger: 'precompute' }, { trigger: 'auto', agentId: 'sub1' }]) {
+    const r = await $.session.compact({ ...extra, messages: COMPACT_MSGS } as never)
+    expect(r.skip).toBeUndefined()
+  }
+  expect(w.compactCalls.length).toBe(4)
+  expect(externalRows(w).some(l => l.skipped === true)).toBe(false)
+})
+
+test('session.compact: an auto compaction with unreadable usage is not skipped', async ($, on) => {
+  const unknown = engine(on, { window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(unknown.compactCalls.length).toBe(1)
+})
+
+test('session.compact: an auto compaction is not skipped when usage throws', async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
+  await start($)
+  w.fail.usage = true
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+})
+
+test('session.compact: idleColdGate=false lets a cold-tier idle compaction run', { options: { idleColdGate: false } }, async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+  expect(externalRows(w).some(l => l.skipped === true)).toBe(false)
+})
+
+test('configFrom: idleColdGate defaults on, "false" and "0" turn it off', () => {
+  expect(configFrom(undefined).idleColdGate).toBe(true)
+  expect(configFrom({ idleColdGate: false }).idleColdGate).toBe(false)
+  expect(configFrom({ idleColdGate: 'false' }).idleColdGate).toBe(false)
+  expect(configFrom({ idleColdGate: '0' }).idleColdGate).toBe(false)
 })
 
 testZh('tool: a compaction without a reported size leaves no stale reading', async ($, on) => {

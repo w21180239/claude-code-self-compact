@@ -68,7 +68,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 87k | 249k | 213k | 147k |
 | 120k | 287k | 250k | 182k |
 
-**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 105k 时，下限 `C(20)` 为 164k，冷启动档 `C(40)` 为 133k。`compact_now` 只有在 `cold_next: true` 时才使用（见门槛一节）。
+**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 105k 时，下限 `C(20)` 为 164k，冷启动档 `C(40)` 为 133k。`compact_now` 在 `cold_next: true` 时使用（见门槛一节），空闲压缩门也使用它（见「插件未发起的压缩」）。
 
 **学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比新学到的 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。分层和所有百分比的基准是压缩窗口，与 `/context` 一致（按模型的 `autoCompactWindow`，例如 1M 模型上的 400k）。首次渲染时它就已知：`session.start` 在注册工具前读一次 usage，与 300 ms 超时竞速，错误吞掉（describe 钩子本身从不读 usage）。这次读取没赶上时，用该模型 id 上次见到的 `{ window, limit }`（`profile.json` 的 `models`，任一步读到不同组合就刷新）顶替，只有从未见过的模型才回退到 1M 的参照窗口。之后某一步读到不同的窗口或上限（`/model` 切换、设置变更）时，描述会像学到新 P 一样失效一次。
 
@@ -124,6 +124,8 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 指令上限 8,000 字符。截断顺序：`done`，再是最早的用户消息，再是 `drop`、`lessons`、最初的需求、`decisions`、`artifacts`（从末尾）。`standing_orders`、`pending`、`next`、语言约定和热 skill 那一句永不截。
 
 **插件未发起的压缩。** 三周日志里 391 次主会话压缩中有 112 次是空闲或自动触发且不带指令，summarizer 没有交接单可循。对触发方不是 `plugin`（auto、manual、`precompute`）且 `instructions` 为空的主会话 `session.compact`，插件补一份兜底指令：通用前言（并非在节点上发起；用户指令逐字保留；列出未完成事项、后台任务和未回答的问题；路径、命令、报错和 ID 原样照抄；以「下一步」收尾）、语言约定、热 skill 行、已保存的最初需求，以及本会话此前排过交接单时该交接单的 `standing_orders` 和 `pending` 原文。同样受 8,000 字符上限约束（先去掉最初需求，再从末尾裁 `pending`）。`/compact` 后手敲的文字不会被替换，subagent 的压缩原样放行。每次这类压缩都记一行 `external`，带 `trigger` 和是否 `injected`。
+
+**冷启动档以下的空闲压缩。** 引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。上下文低于冷启动档时，这次压缩得不偿失：压缩后上下文仍约为 P，下一次请求照样要付重写的钱。`idleColdGate` 开启（默认）时，主会话的 `auto` 压缩在上下文低于冷启动档时被插件跳过，并记一行 `external`，带 `skipped: true` 和 `pct`。阈值触发的 auto-compact 远高于冷启动档（冷启动档以紧急档为上限，最多为上限的 80%），因此不会被跳过；`/compact`、`precompute`、插件和 subagent 的压缩同样放行，读不到上下文大小时也不跳过。建议把 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 设在冷启动档附近（例如 P = 103k、F = 105k 时设 135000），引擎在此以下就不会尝试；插件的门槛继续跟踪学到的 P。
 
 ## 语言约定
 
@@ -199,7 +201,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 超过约 2 MB 时，`log.jsonl` 会移到 `log.1.jsonl`，另起新文件；读不出来的日志原样保留，不会被覆盖。
 
-`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`）、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
+`log.jsonl` 每次请求一行 JSON：`ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`；被空闲门跳过时另带 `skipped` 和 `pct`）、`self-check`、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`（`self-check:declined` 上是模型给出的跳过原因，最多 200 字符）、可选的 `pSample` 和 `p`、`langSource`（`queued`、`done`）、`expected` 和 `got`（`lang-drift`）、`beforePct`、`afterPct`、`durationMs`。
 
 ## 语言
 
