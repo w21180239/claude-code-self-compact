@@ -517,7 +517,7 @@ const MIN_GAIN_K = 25
 // A cold next request rewrites the whole context at 2x cache write: 2 / 0.1 = 20 cache reads, so the cold break-even is C(n + 20).
 export const COLD_EXTRA_CALLS = 20
 
-/** Tier sizes in tokens from the post-compact size p: capped at urgent (80% of the auto-compact limit at most), then raised to p + MIN_GAIN_K.. `resume` is the learned exit-resume rate: it weights the cold break-even for /exit; without it the exit tier is the floor. */
+/** Tier sizes in tokens from the post-compact size p: capped at urgent (80% of the auto-compact limit at most), then raised to p + MIN_GAIN_K. `resume` is the learned exit-resume rate: it weights the cold break-even for /exit; without it the exit tier is the floor. */
 export function thresholds(p: number, window: number, cfg: Config, limit = window, resume?: number): Thresholds {
   const cost = cfg.compactCostK * 1_000
   const c = (n: number) => callsToTokens(n, p, cost)
