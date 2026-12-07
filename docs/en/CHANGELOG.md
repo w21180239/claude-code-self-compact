@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.1 - 2026-12-07
+
+- Fixed: in Orca structured chats one `compact_now` could submit `/compact` several times. When another plugin swallowed the `session.compact` event before this mod saw it, a successful compaction had no result, was treated as a failure and was retried; each retry answered "Not enough messages to compact." and the queued request survived. A command that ran to completion is now final: a shorter transcript counts as success (the continuation is sent once), any other outcome, including a skip such as "Not enough messages to compact.", gives up with no retry. Only a rejected command, where nothing ran, is retried.
+
 ## 0.13.0 - 2026-12-05
 
 - Added: `compact_now` in Orca structured chats uses Claude Code's native `/compact` command with the handoff instructions, then submits the continuation after the engine reports successful compaction. The same context thresholds apply, and below-floor calls in chat are denied without a confirmation dialog. Ordinary print and scheduled one-shot sessions remain ineligible.

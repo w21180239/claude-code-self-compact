@@ -2022,12 +2022,15 @@ async function runCompact($: Dollar): Promise<void> {
     $.ui.status(S().statusCompacting)
     let failure: string | undefined
     let tokensAfter: number | undefined
+    let final = false
     try {
       const r = state.orcaChat
         ? await compactInSDK($, p.instructions)
         : await $.session.compact({ instructions: p.instructions })
-      if (typeof r.skip === 'string') failure = r.skip
-      else tokensAfter = r.tokensAfter
+      if (typeof r.skip === 'string') {
+        failure = r.skip
+        final = 'final' in r && r.final === true
+      } else tokensAfter = r.tokensAfter
     } catch (err) {
       failure = errText(err)
     }
@@ -2043,7 +2046,7 @@ async function runCompact($: Dollar): Promise<void> {
       $.ui.status(S().statusQueued(p.h.node))
       if (state.lastEndForced) state.forceFailed = true
       // Before an exit no later turn comes to retry at.
-      if (state.finalTry || (state.exitAfter && state.retries >= MAX_RETRIES)) await giveUp($, p, failure)
+      if (final || state.finalTry || (state.exitAfter && state.retries >= MAX_RETRIES)) await giveUp($, p, failure)
       else if (state.retries < MAX_RETRIES) {
         state.retries++
         arm($, RETRY_MS)
@@ -2077,13 +2080,33 @@ async function runCompact($: Dollar): Promise<void> {
   }
 }
 
-async function compactInSDK($: Dollar, instructions: string) {
+/** Main-session message count; undefined when the engine cannot list them. */
+async function messageCount($: Dollar): Promise<number | undefined> {
+  try {
+    const raw = await $.session.messages()
+    return Array.isArray(raw) ? raw.length : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * One /compact submission per request. `final` marks an outcome a retry cannot change: the command ran to completion
+ * (for example "Not enough messages to compact."). Only a rejected command.run, where nothing ran, is retried.
+ */
+async function compactInSDK($: Dollar, instructions: string): Promise<{ skip?: string; tokensAfter?: number; final?: boolean }> {
   const attempt: NonNullable<State['sdkAttempt']> = { instructions: instructions.trim() }
   state.sdkAttempt = attempt
+  const before = await messageCount($)
   try {
     // Headless compaction runs as a slash-command turn. The command receipt has no compaction result.
     await $.command.run({ command: 'compact', args: attempt.instructions })
-    return attempt.result ?? { skip: '/compact finished without a compaction result' }
+    const r = attempt.result
+    if (r !== undefined) return typeof r.skip === 'string' ? { skip: r.skip, final: true } : r
+    // An earlier plugin can swallow session.compact before this mod sees it although the compaction ran: a shorter transcript is the receipt.
+    const after = await messageCount($)
+    if (before !== undefined && after !== undefined && after < before) return {}
+    return { skip: '/compact finished without a compaction result', final: true }
   } finally {
     if (state.sdkAttempt === attempt) state.sdkAttempt = undefined
   }

@@ -1033,11 +1033,77 @@ testZh('executor: structured Orca compacts through the command before continuing
   expect(w.log().at(-1)?.result).toBe('done')
 })
 
-testZh('executor: a structured Orca command without a compaction result retries', async ($, on) => {
-  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' })
+const ORCA_ENV = { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' }
+
+/** A structured Orca chat whose queued compaction is due: `run` stands in for the engine's /compact command. */
+async function orcaDue($: Dollar, on: On, run: (w: ReturnType<typeof engine>, args: string) => Promise<void> | void) {
+  const w = engine(on, undefined, ORCA_ENV)
+  w.messages.push({ role: 'assistant', text: 'a', toolUses: [] }, { role: 'user', text: 'b', toolUses: [] })
+  const commands: string[] = []
+  on('command.run', async (_, e) => {
+    commands.push(e.args ?? '')
+    await run(w, e.args ?? '')
+    return {}
+  })
+  await start($, false)
+  await turnStart($, 't1')
+  await call($, HANDOFF)
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  return { ...w, commands }
+}
+
+testZh('executor: a structured Orca command with no hook result and an unchanged transcript is final, not retried', async ($, on) => {
+  const w = await orcaDue($, on, () => {})
+  expect(w.commands).toHaveLength(1)
+  expect(w.submits).toEqual([])
+  expect(w.log().at(-1)?.result).toBe('failed')
+  await w.clock.advance(60_000)
+  expect(w.commands).toHaveLength(1)
+  expect(w.log().some(row => row.result === 'done')).toBe(false)
+})
+
+testZh('executor: a structured Orca compaction whose session.compact hook was swallowed counts as done when the transcript shrank', async ($, on) => {
+  const w = await orcaDue($, on, w => {
+    // The compaction ran, but the event never reached this mod.
+    w.messages.splice(0, w.messages.length, { role: 'user', text: 'summary', toolUses: [] })
+  })
+  expect(w.commands).toHaveLength(1)
+  expect(w.log().at(-1)?.result).toBe('done')
+  expect(w.submits).toHaveLength(1)
+  await w.clock.advance(60_000)
+  expect(w.commands).toHaveLength(1)
+  expect(w.submits).toHaveLength(1)
+})
+
+testZh('executor: a structured Orca "Not enough messages to compact." skip is final', async ($, on) => {
+  const w = engine(on, undefined, ORCA_ENV)
+  w.compactPlan.splice(0, 1, 'busy')
+  const commands: string[] = []
+  on('command.run', async (_, e) => {
+    commands.push(e.args ?? '')
+    await $.session.compact({ trigger: 'manual', instructions: e.args, messages: COMPACT_MSGS } as never)
+    return {}
+  })
+  await start($, false)
+  await turnStart($, 't1')
+  await call($, HANDOFF)
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  expect(commands).toHaveLength(1)
+  expect(w.log().at(-1)?.result).toBe('failed')
+  await w.clock.advance(60_000)
+  expect(commands).toHaveLength(1)
+  expect(w.submits).toEqual([])
+})
+
+testZh('executor: a structured Orca command that rejects is retried', async ($, on) => {
+  const w = engine(on, undefined, ORCA_ENV)
   let commands = 0
-  on('command.run', () => {
+  on('command.run', async (_, e) => {
     commands++
+    if (commands === 1) throw new Error('turn running')
+    await $.session.compact({ trigger: 'manual', instructions: e.args, messages: COMPACT_MSGS } as never)
     return {}
   })
   await start($, false)
@@ -1046,11 +1112,12 @@ testZh('executor: a structured Orca command without a compaction result retries'
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   expect(commands).toBe(1)
-  expect(w.submits).toEqual([])
-  expect(w.log().some(row => row.result === 'done')).toBe(false)
   await w.clock.advance(2_000)
   expect(commands).toBe(2)
-  expect(w.submits).toEqual([])
+  expect(w.log().at(-1)?.result).toBe('done')
+  expect(w.submits).toHaveLength(1)
+  await w.clock.advance(60_000)
+  expect(commands).toBe(2)
 })
 
 testZh('executor: not during a running turn', async ($, on) => {
