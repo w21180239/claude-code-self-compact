@@ -161,7 +161,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 压缩被跳过或抛错 | 每 2 秒重试，最多 5 次，下一个主轮结束再试一次，仍失败则放弃，弹 toast，并在 Claude 的下一个工具结果或 prompt 里附上说明。 |
 | subagent、普通 `-p`、一次性定时任务 | 拒绝，不提醒。 |
 
-插件通过 `ORCA_STRUCTURED_SESSION=1` 和非空的 `ORCA_AGENT_SESSION_ID` 识别 Orca 聊天。聊天沿用相同的 token 门槛和队列，交互确认框仅在 TUI 可用。SDK 引擎在命令轮次内执行压缩，因此执行器使用 `$.command.run({ command: 'compact', args: instructions })`。插件以匹配的主会话 `session.compact` 结果确认压缩成功并读取 token 数，再用 `$.prompt.submit` 发送续接消息。只有命令回执时走原有的重试流程。
+插件通过 `ORCA_STRUCTURED_SESSION=1` 和非空的 `ORCA_AGENT_SESSION_ID` 识别 Orca 聊天。聊天沿用相同的 token 门槛和队列，交互确认框仅在 TUI 可用。SDK 引擎在命令轮次内执行压缩，因此执行器使用 `$.command.run({ command: 'compact', args: instructions })`。插件以匹配的主会话 `session.compact` 结果确认压缩成功并读取 token 数，再用 `$.prompt.submit` 发送续接消息。若更早的插件吞掉了该事件，则以对话消息数比命令执行前变少确认成功。命令已跑完的其他结果（包括 “Not enough messages to compact.” 这类 skip）都是终局：请求直接放弃、不重试，一次请求只提交一次 `/compact`。只有 `$.command.run` 被拒绝（什么都没执行）时才走重试流程。
 
 `compact_now` 不等待压缩完成。引擎拒绝在轮次进行中调用 compact，所以 handler 只做门槛检查、落盘、排队、返回。
 
