@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "Claude Code plugin that lets Claude compact its own context at task milestones: agent-initiated /compact with self-written handoff instructions, gated by context size, then auto-continue. Smarter auto-compact for long sessions. English and Chinese UI.",
   "author": { "name": "w21180239" },
   "license": "MIT",
@@ -24,19 +24,19 @@
       "type": "number",
       "title": "Floor payback (calls)",
       "description": "The floor is the context size at which compacting pays back within this many later calls. At least 2",
-      "default": 20
+      "default": 40
     },
     "nodeCalls": {
       "type": "number",
       "title": "Node payback (calls)",
       "description": "Any clean node may compact from the size that pays back within this many calls. At least 2",
-      "default": 10
+      "default": 20
     },
     "workCalls": {
       "type": "number",
       "title": "Work payback (calls)",
       "description": "The turn-end self-check treats a block of work as a node from the size that pays back within this many calls. At least 2",
-      "default": 8
+      "default": 15
     },
     "urgentK": {
       "type": "number",
@@ -48,7 +48,7 @@
       "type": "number",
       "title": "Compaction cost (k tokens)",
       "description": "Fixed cost of one compaction (summary plus re-caching) in the payback formula. Minimum 1",
-      "default": 105
+      "default": 170
     },
     "nudgeStepPct": {
       "type": "number",

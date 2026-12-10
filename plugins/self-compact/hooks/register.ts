@@ -22,12 +22,14 @@ export type Config = {
 
 export const DEFAULTS: Config = {
   floorPct: 0,
-  floorCalls: 20,
-  nodeCalls: 10,
-  workCalls: 8,
+  // Calibrated on 14 days of transcripts: after 209 plugin compactions the session ran p25 70 / p50 127 more main calls.
+  floorCalls: 40,
+  nodeCalls: 20,
+  workCalls: 15,
   nudgeStepPct: 5,
   urgentK: 350,
-  compactCostK: 105,
+  // Measured: the first post-compact request writes ~77k to cache at 2x instead of reading it at 0.1x, plus a ~5k-token summary at 5x.
+  compactCostK: 170,
   enabled: true,
   releaseStopHooks: false,
   autoNodes: true,
@@ -294,7 +296,7 @@ export const STRINGS: Record<Lang, Strings> = {
 
 Tiers (enforced; compaction leaves ~${k(tiers(cfg, t).p)}): <${tierText(cfg, tiers(cfg, t), "floor")} denied; ${tierText(cfg, tiers(cfg, t), "floor")}-${tierText(cfg, tiers(cfg, t), "node")} only at a big phase handoff; >=${tierText(cfg, tiers(cfg, t), "node")} any clean node, nudged; >=${tierText(cfg, tiers(cfg, t), "urgent")} compact at the next safe step, no perfect node needed. cold_next=true (next request >1h away): floor ${tierText(cfg, tiers(cfg, t), "cold")}.
 
-Good nodes: a verified block end (push, merge, PR, tests green, sent, todos done), topic change, phase handoff, subagent returned, delegation waiting, work saved for review. Anti-nodes: open question, unsent draft, new user rule not yet in standing_orders, mid retry/debug loop, unread agent result.
+Good nodes: a verified block end (push, merge, PR, tests green, sent, todos done), topic change, phase handoff, subagent returned, delegation waiting, work saved for review. Anti-nodes: open question, unsent draft, user rule not in standing_orders, mid retry/debug, unread agent result, nothing left to do.
 
 The plugin flags nodes (push, PR, tests, sent): act when the phase is closed.
 
@@ -448,7 +450,7 @@ After "Queued", end the turn now: one line, call no more tools.
 
 好节点：一块工作收尾并已验证（push、合并、PR、测试通过、消息已发、待办全完成），转新需求；状态刚落盘；用户换话题；阶段交接；子代理返回；任务委派出去进入等待（pending 写明每个任务及回报方式）；成果落盘待用户审阅；用户说"等会 compact/继续/下一个"。
 
-反节点（不要调用）：提问没答且答案决定下一步；外发草稿等用户说"发"；用户刚纠正或给了新规则/授权但未写进 standing_orders；轮询、重试、调试循环中途；API 刚报错；等用户登录或处理弹窗；后台 agent 结果已到未读。
+反节点（不要调用）：提问没答且答案决定下一步；外发草稿等用户说"发"；用户刚纠正或给了新规则/授权但未写进 standing_orders；轮询、重试、调试循环中途；API 刚报错；等用户登录或弹窗；后台 agent 结果已到未读；已无后续任务。
 
 standing_orders 填用户"不要/必须"、授权、偏好的原话；pending 列每个在跑任务、待批准草稿、等外部回复的事及回报方式；next 写压缩后第一步具体动作。
 
@@ -1279,6 +1281,8 @@ type State = {
   // This session's latest post-compact size, and whether the next main step is to be sampled for it.
   sessionP?: number
   awaitingPSample: boolean
+  /** After an unconfirmed compaction: a P sample at or above this is a compaction that did not run. */
+  pSampleMax?: number
   heavyNoted: boolean
   /** Last window read by usageOf; the describe hook cannot read usage itself (breakdown re-enters it). Survives resets: the window is not per-conversation. */
   window?: number
@@ -2023,6 +2027,7 @@ async function runCompact($: Dollar): Promise<void> {
     let failure: string | undefined
     let tokensAfter: number | undefined
     let final = false
+    let unconfirmed = false
     try {
       const r = state.orcaChat
         ? await compactInSDK($, p.instructions)
@@ -2030,7 +2035,10 @@ async function runCompact($: Dollar): Promise<void> {
       if (typeof r.skip === 'string') {
         failure = r.skip
         final = 'final' in r && r.final === true
-      } else tokensAfter = r.tokensAfter
+      } else {
+        tokensAfter = r.tokensAfter
+        unconfirmed = 'unconfirmed' in r && r.unconfirmed === true
+      }
     } catch (err) {
       failure = errText(err)
     }
@@ -2054,16 +2062,19 @@ async function runCompact($: Dollar): Promise<void> {
       return
     }
     // The usage reading can lag the compaction; the result's own count wins.
-    const after =
-      tokensAfter !== undefined && ctx.window
+    // Unconfirmed: the usage reading still shows the old context, so no after figure.
+    const after = unconfirmed
+      ? undefined
+      : tokensAfter !== undefined && ctx.window
         ? pctOf({ tokens: tokensAfter, window: ctx.window, limit: ctx.limit })
         : pctOf({ ...(await $.session.usage()).context, limit: state.limit })
     const durationMs = (await $.clock.now()) - started
     await noteCompaction($)
     const sk = await skillOutcome($, p)
-    await dropPending($, p, { result: 'done', beforePct: before, afterPct: after, durationMs, langSource: p.langSource, skills: sk.log })
+    await dropPending($, p, { result: 'done', beforePct: before, afterPct: after, durationMs, langSource: p.langSource, skills: sk.log, ...(unconfirmed ? { unconfirmed: true } : {}) })
     state.lastNudgedTokens = undefined
     state.awaitingPSample = true
+    state.pSampleMax = unconfirmed && ctx.tokens !== undefined ? ctx.tokens - MIN_GAIN_K * 1_000 : undefined
     // The old step total is stale; the result's count stands in until the next step.
     state.lastStepTokens = tokensAfter
     state.checkedAt.clear()
@@ -2077,6 +2088,16 @@ async function runCompact($: Dollar): Promise<void> {
     await logLine($, { node: p.h.node, pct: p.requestedPct, result: 'error', reason: errText(err) })
   } finally {
     state.compacting = false
+  }
+}
+
+/** Engine context tokens; undefined when usage cannot be read. */
+async function contextTokens($: Dollar): Promise<number | undefined> {
+  try {
+    const t = (await $.session.usage()).context.tokens
+    return typeof t === 'number' && t > 0 ? t : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -2094,19 +2115,23 @@ async function messageCount($: Dollar): Promise<number | undefined> {
  * One /compact submission per request. `final` marks an outcome a retry cannot change: the command ran to completion
  * (for example "Not enough messages to compact."). Only a rejected command.run, where nothing ran, is retried.
  */
-async function compactInSDK($: Dollar, instructions: string): Promise<{ skip?: string; tokensAfter?: number; final?: boolean }> {
+async function compactInSDK($: Dollar, instructions: string): Promise<{ skip?: string; tokensAfter?: number; final?: boolean; unconfirmed?: boolean }> {
   const attempt: NonNullable<State['sdkAttempt']> = { instructions: instructions.trim() }
   state.sdkAttempt = attempt
   const before = await messageCount($)
+  const tokensBefore = await contextTokens($)
   try {
     // Headless compaction runs as a slash-command turn. The command receipt has no compaction result.
     await $.command.run({ command: 'compact', args: attempt.instructions })
     const r = attempt.result
     if (r !== undefined) return typeof r.skip === 'string' ? { skip: r.skip, final: true } : r
-    // An earlier plugin can swallow session.compact before this mod sees it although the compaction ran: a shorter transcript is the receipt.
+    // An earlier plugin can swallow session.compact before this mod sees it although the compaction ran: a shorter transcript or a smaller context is the receipt.
     const after = await messageCount($)
     if (before !== undefined && after !== undefined && after < before) return {}
-    return { skip: '/compact finished without a compaction result', final: true }
+    const tokensAfter = await contextTokens($)
+    if (tokensBefore !== undefined && tokensAfter !== undefined && tokensAfter < tokensBefore - MIN_GAIN_K * 1_000) return { tokensAfter }
+    // No receipt, but the command ran to completion: in 42 of 42 such runs (0.13.1) the transcript shows the compaction. Resume anyway; a needless continuation costs one turn, a missing one stalls the chat.
+    return { unconfirmed: true }
   } finally {
     if (state.sdkAttempt === attempt) state.sdkAttempt = undefined
   }
@@ -2247,7 +2272,12 @@ async function onMainStep($: Dollar, u: StepUsage, messageCount: number): Promis
   if (!Number.isFinite(total) || total <= 0) return
   state.lastStepTokens = total
   if (state.baseline === undefined && messageCount <= BASELINE_MAX_MESSAGES) state.baseline = total
-  if (state.awaitingPSample) await learnSample($, total)
+  if (state.awaitingPSample) {
+    const max = state.pSampleMax
+    state.pSampleMax = undefined
+    if (max === undefined || total < max) await learnSample($, total)
+    else state.awaitingPSample = false
+  }
   if ((!state.interactive && !state.orcaChat) || !state.cfg.enabled || (await $.env.get('DISABLE_COMPACT')) === '1') return
   if (state.pending !== undefined || state.compacting) return
   const { window, limit } = await usageOf($)
@@ -2720,8 +2750,9 @@ export const register: Register = (on, options) => {
   // Auto-compact and /compact shrink the context too; a pre-compaction step total would reopen the gate.
   on('session.compact', async ($, e, next) => {
     const attempt = state.sdkAttempt
-    if (attempt !== undefined && e.agentId === undefined && e.trigger === 'manual' &&
-        e.instructions?.trim() === attempt.instructions) {
+    // The engine may wrap the command's args, so containment matches too.
+    if (attempt !== undefined && e.agentId === undefined && e.trigger !== 'auto' &&
+        (e.instructions ?? '').includes(attempt.instructions)) {
       const result = await next(e)
       attempt.result = result
       return result
