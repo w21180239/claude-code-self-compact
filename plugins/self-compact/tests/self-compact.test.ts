@@ -39,12 +39,12 @@ import type { Handoff, PEst, SkillUse } from '../hooks/register'
 const TH = (p: number, window = 1_000_000, cfg = DEFAULTS) => thresholds(p, window, cfg)
 
 test('gate: below the call-count floor denies, at it opens', () => {
-  // P = 90k: C(20) = (1.05M + 20*90k) / 19 = 150k.
-  const g = gate({ tokens: 140_000, window: 1_000_000 }, TH(90_000), 'en')
+  // P = 90k: C(40) = (1.7M + 40*90k) / 39 = 135.9k.
+  const g = gate({ tokens: 130_000, window: 1_000_000 }, TH(90_000), 'en')
   expect(g.ok).toBe(false)
-  if (!g.ok) expect(g.reason).toContain('15%')
-  if (!g.ok) expect(g.reason).toContain('150k')
-  expect(gate({ tokens: 150_000, window: 1_000_000 }, TH(90_000), 'en')).toEqual({ ok: true, pct: 15 })
+  if (!g.ok) expect(g.reason).toContain('13.6%')
+  if (!g.ok) expect(g.reason).toContain('136k')
+  expect(gate({ tokens: 136_000, window: 1_000_000 }, TH(90_000), 'en')).toEqual({ ok: true, pct: 13.6 })
 })
 
 test('gate: missing usage denies', () => {
@@ -55,8 +55,8 @@ test('gate: missing usage denies', () => {
 
 test('gate: a 200k window keeps the same floor in tokens', () => {
   const t = TH(90_000, 200_000)
-  expect(gate({ tokens: 140_000, window: 200_000 }, t, 'en').ok).toBe(false)
-  expect(gate({ tokens: 150_000, window: 200_000 }, t, 'en')).toEqual({ ok: true, pct: 75 })
+  expect(gate({ tokens: 135_000, window: 200_000 }, t, 'en').ok).toBe(false)
+  expect(gate({ tokens: 136_000, window: 200_000 }, t, 'en')).toEqual({ ok: true, pct: 68 })
 })
 
 test('gate: floorPct is an extra lower bound on a 1M window', () => {
@@ -67,13 +67,13 @@ test('gate: floorPct is an extra lower bound on a 1M window', () => {
 })
 
 test('nudgeLevel: starts at the node tier, steps by nudgeStepPct, urgent at 350k', () => {
-  // P = 90k on 1M: node C(10) = 216.7k.
+  // P = 90k on 1M: node C(20) = 184.2k.
   const t = TH(90_000)
   const step = 50_000
-  expect(nudgeLevel(216_000, undefined, t, step)).toBe('none')
-  expect(nudgeLevel(217_000, undefined, t, step)).toBe('soft')
-  expect(nudgeLevel(240_000, 217_000, t, step)).toBe('none')
-  expect(nudgeLevel(270_000, 217_000, t, step)).toBe('soft')
+  expect(nudgeLevel(184_000, undefined, t, step)).toBe('none')
+  expect(nudgeLevel(185_000, undefined, t, step)).toBe('soft')
+  expect(nudgeLevel(230_000, 185_000, t, step)).toBe('none')
+  expect(nudgeLevel(235_000, 185_000, t, step)).toBe('soft')
   expect(nudgeLevel(350_000, undefined, t, step)).toBe('urgent')
   // Crossing into urgent escalates at once.
   expect(nudgeLevel(350_000, 340_000, t, step)).toBe('urgent')
@@ -92,18 +92,18 @@ test('callsToTokens: P=87k matches the spec table', () => {
 })
 
 test('thresholds: the cold tier is the break-even of floorCalls + 20 calls', () => {
-  // P = 103k, F = 105k: C(20) = 163.7k, C(40) = (1.05M + 40 * 103k) / 39 = 132.6k.
+  // P = 103k, F = 170k: C(40) = 149.2k, C(60) = (1.7M + 60 * 103k) / 59 = 133.6k.
   const t = thresholds(103_000, 1_000_000, DEFAULTS)
-  expect(Math.round(t.floor / 1000)).toBe(164)
-  expect(t.cold).toBe(callsToTokens(40, 103_000, 105_000))
-  expect(Math.round(t.cold / 1000)).toBe(133)
+  expect(Math.round(t.floor / 1000)).toBe(149)
+  expect(t.cold).toBe(callsToTokens(60, 103_000, 170_000))
+  expect(Math.round(t.cold / 1000)).toBe(134)
   // floorCalls moves it: C(30 + 20), with a dearer compaction so the p + 25k raise stays out of the way.
   const dear = { ...DEFAULTS, floorCalls: 30, compactCostK: 300 }
   expect(thresholds(103_000, 1_000_000, dear).cold).toBe(callsToTokens(50, 103_000, 300_000))
 })
 
 test('thresholds: the cold tier is capped at urgent and raised to p + 25k', () => {
-  const small = thresholds(87_000, 200_000, { ...DEFAULTS, compactCostK: 300 })
+  const small = thresholds(87_000, 200_000, { ...DEFAULTS, compactCostK: 500 })
   expect(small.urgent).toBe(160_000)
   expect(small.cold).toBe(160_000)
   expect(thresholds(100_000, 1_000_000, { ...DEFAULTS, compactCostK: 50 }).cold).toBe(125_000)
@@ -124,7 +124,8 @@ test('thresholds: 200k window clamps', () => {
 })
 
 test('thresholds: P=200k is heavy', () => {
-  expect(thresholds(200_000, 1_000_000, DEFAULTS).heavy).toBe(true) // C(8)=379k >= 350k
+  expect(thresholds(220_000, 1_000_000, DEFAULTS).heavy).toBe(true) // C(15)=357k >= 350k
+  expect(thresholds(200_000, 1_000_000, DEFAULTS).heavy).toBe(false) // C(15)=336k
 })
 
 test('thresholds: floorPct is an extra lower bound', () => {
@@ -139,7 +140,13 @@ test('thresholds: every tier is at least P + 25k, even above urgentK', () => {
 
 test('thresholds: the minimum gain leaves default tiers unchanged', () => {
   const t = thresholds(87_000, 1_000_000, DEFAULTS)
-  expect([t.floor, t.node, t.work, t.urgent].map(v => Math.round(v / 1000))).toEqual([147, 213, 249, 350])
+  expect([t.floor, t.node, t.work, t.urgent].map(v => Math.round(v / 1000))).toEqual([133, 181, 215, 350])
+})
+
+test('thresholds: calibrated defaults at the measured P=89k', () => {
+  // F 170k; floor C(40), node C(20), work C(15), cold C(60).
+  const t = thresholds(89_000, 1_000_000, DEFAULTS)
+  expect([t.cold, t.floor, t.node, t.work, t.urgent].map(v => Math.round(v / 1000))).toEqual([119, 135, 183, 217, 350])
 })
 
 test('configFrom: calls clamp to >= 2', () => {
@@ -312,6 +319,11 @@ test('instructions: original request trimmed after lessons, before decisions', (
 // effects (files, status line, tool results), never through an imported binding.
 
 const testZh = (name: string, body: TestBody) => test(name, { options: { language: 'zh' } }, body)
+
+// The pre-0.14 cost model (F 105k, payback 20/10/8 calls): mechanism tests keep their hand-checked numbers under it.
+const LEGACY = { floorCalls: 20, nodeCalls: 10, workCalls: 8, compactCostK: 105 }
+const LEGACY_CFG = { ...DEFAULTS, ...LEGACY }
+const testZhLegacy = (name: string, body: TestBody) => test(name, { options: { language: 'zh', ...LEGACY } }, body)
 
 type On = Parameters<TestBody>[1]
 type Dollar = Parameters<TestBody>[0]
@@ -501,7 +513,7 @@ testZh('tool: a structured Orca session applies the floor', async ($, on) => {
   expect(w.handoffs()).toEqual([])
 })
 
-testZh('tool: below floor denied with pct', async ($, on) => {
+testZhLegacy('tool: below floor denied with pct', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   await start($)
   const r = await call($, HANDOFF)
@@ -557,7 +569,7 @@ testZh('tool: below floor, a decline logs the answer it got', async ($, on) => {
   expect(w.log().at(-1)).toMatchObject({ result: 'denied:declined', reason: 'answer: 改天再说' })
 })
 
-testZh('tool: below floor without user_requested never asks', async ($, on) => {
+testZhLegacy('tool: below floor without user_requested never asks', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   w.ask.answer = '现在压缩'
   const asked = w.ask.calls
@@ -570,7 +582,7 @@ testZh('tool: below floor without user_requested never asks', async ($, on) => {
 // ---- cold_next ----
 // Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119k.
 
-test('tool: cold_next between the cold tier and the floor queues with no dialog', async ($, on) => {
+test('tool: cold_next between the cold tier and the floor queues with no dialog', { options: LEGACY }, async ($, on) => {
   const w = engine(on, { tokens: 135_000, window: 1_000_000 })
   w.ask.answer = 'Compact now'
   await start($)
@@ -583,7 +595,7 @@ test('tool: cold_next between the cold tier and the floor queues with no dialog'
   expect(w.log().at(-1)).toMatchObject({ result: 'queued', cold: true })
 })
 
-test('tool: cold_next below the cold tier is denied naming the cold tier, even when user_requested', async ($, on) => {
+test('tool: cold_next below the cold tier is denied naming the cold tier, even when user_requested', { options: LEGACY }, async ($, on) => {
   const w = engine(on, { tokens: 110_000, window: 1_000_000 })
   w.ask.answer = 'Compact now'
   await start($)
@@ -595,7 +607,7 @@ test('tool: cold_next below the cold tier is denied naming the cold tier, even w
   expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', cold: true })
 })
 
-test('tool: only cold_next === true selects the cold tier', async ($, on) => {
+test('tool: only cold_next === true selects the cold tier', { options: LEGACY }, async ($, on) => {
   const w = engine(on, { tokens: 135_000, window: 1_000_000 })
   await start($)
   for (const v of ['true', 1, false]) expect((await call($, { ...HANDOFF, cold_next: v })).deny).toContain('150k')
@@ -609,13 +621,13 @@ testZh('tool: cold_next below the cold tier reads in Chinese', async ($, on) => 
   expect(r.deny).toContain('冷启动门槛')
 })
 
-test('tool description names cold_next and its floor', async ($, on) => {
+test('tool description names cold_next and its floor', { options: LEGACY }, async ($, on) => {
   const w = engine(on)
   await start($)
   expect(w.registered[0].description).toContain('cold_next=true (next request >1h away): floor 119k (12%)')
 })
 
-testZh('tool description (zh) names cold_next and its floor', async ($, on) => {
+testZhLegacy('tool description (zh) names cold_next and its floor', async ($, on) => {
   const w = engine(on)
   await start($)
   expect(w.registered[0].description).toContain('cold_next=true（下次请求在 1 小时后）：下限 119k（12%）')
@@ -1053,14 +1065,53 @@ async function orcaDue($: Dollar, on: On, run: (w: ReturnType<typeof engine>, ar
   return { ...w, commands }
 }
 
-testZh('executor: a structured Orca command with no hook result and an unchanged transcript is final, not retried', async ($, on) => {
+testZh('executor: a structured Orca command with no receipt resumes once as unconfirmed, not retried', async ($, on) => {
+  // 0.13.1 logged 42 such runs as failed and sent no continuation; every transcript showed the compaction.
   const w = await orcaDue($, on, () => {})
   expect(w.commands).toHaveLength(1)
-  expect(w.submits).toEqual([])
-  expect(w.log().at(-1)?.result).toBe('failed')
+  const row = w.log().at(-1)
+  expect(row?.result).toBe('done')
+  expect(row?.unconfirmed).toBe(true)
+  expect(row?.afterPct).toBeUndefined()
+  expect(w.submits).toHaveLength(1)
   await w.clock.advance(60_000)
   expect(w.commands).toHaveLength(1)
-  expect(w.log().some(row => row.result === 'done')).toBe(false)
+  expect(w.submits).toHaveLength(1)
+})
+
+testZh('executor: a structured Orca compaction with no hook result counts as done when the context shrank', async ($, on) => {
+  const w = await orcaDue($, on, w => {
+    w.usage.tokens = 60_000
+  })
+  const row = w.log().at(-1)
+  expect(row?.result).toBe('done')
+  expect(row?.unconfirmed).toBeUndefined()
+  expect(row?.afterPct).toBe(6)
+  expect(w.submits).toHaveLength(1)
+})
+
+testZh('executor: after an unconfirmed Orca compaction a step at the old size is not learned as P', async ($, on) => {
+  const w = await orcaDue($, on, () => {})
+  expect(w.log().at(-1)?.unconfirmed).toBe(true)
+  await modelStep($, w, 200_000)
+  expect(w.log().some(r => r.result === 'p-sample')).toBe(false)
+})
+
+testZh('executor: after an unconfirmed Orca compaction a small step is learned as P', async ($, on) => {
+  const w = await orcaDue($, on, () => {})
+  await modelStep($, w, 80_000)
+  expect(w.log().find(r => r.result === 'p-sample')?.pSample).toBe(80_000)
+})
+
+testZh('session.compact: a wrapped manual /compact still reaches the Orca attempt', async ($, on) => {
+  const w = await orcaDue($, on, async (w, args) => {
+    // Usage and transcript stay put, so only the hook result can confirm it.
+    w.wait.afterTokens = w.usage.tokens
+    await $.session.compact({ trigger: 'manual', instructions: `Engine preface.\n${args}`, messages: COMPACT_MSGS } as never)
+  })
+  const row = w.log().at(-1)
+  expect(row?.result).toBe('done')
+  expect(row?.unconfirmed).toBeUndefined()
 })
 
 testZh('executor: a structured Orca compaction whose session.compact hook was swallowed counts as done when the transcript shrank', async ($, on) => {
@@ -1291,7 +1342,7 @@ const ctxOf = async ($: Dollar) => ((await bash($)).context ?? []).join(' ')
 
 const stop = ($: Dollar) => $.classic.Stop({ stop_hook_active: false } as never)
 
-testZh('nudge: none below 20%', async ($, on) => {
+testZhLegacy('nudge: none below 20%', async ($, on) => {
   const w = engine(on)
   await start($)
   await modelStep($, w, 65_000)
@@ -1398,7 +1449,7 @@ testZh('nudge: counts afresh after a compaction', async ($, on) => {
   expect(await ctxOf($)).toContain('30%')
 })
 
-testZh('baseline: seeds P (baseline + 25k) while nothing is learned', async ($, on) => {
+testZhLegacy('baseline: seeds P (baseline + 25k) while nothing is learned', async ($, on) => {
   // First step 120k: P = 145k, floor C(20) = 208k.
   const w = engine(on, { tokens: 200_000, window: 1_000_000 })
   await start($)
@@ -1464,7 +1515,7 @@ testZh('session.end (/clear): a queued request and its timer do not leak into th
   expect(w.compactCalls.length).toBe(0)
 })
 
-testZh('session.end (/clear): nudge counters, notes and baseline start afresh', async ($, on) => {
+testZhLegacy('session.end (/clear): nudge counters, notes and baseline start afresh', async ($, on) => {
   const w = engine(on)
   await start($)
   await modelStep($, w, 65_000)
@@ -1590,7 +1641,7 @@ testZh('tool description (zh): short, with tiers, nodes, anti-nodes and the end-
   await start($)
   const d = w.registered[0].description
   expect(d.length).toBeLessThanOrEqual(710)
-  for (const s of ['150k（15%）', '217k（22%）', '350k（35%）', '好节点', '反节点', '标出节点', '不要再调用']) expect(d).toContain(s)
+  for (const s of ['136k（14%）', '184k（18%）', '350k（35%）', '好节点', '反节点', '标出节点', '不要再调用']) expect(d).toContain(s)
 })
 
 test('configFrom: defaults, strings and booleans', () => {
@@ -1666,7 +1717,7 @@ test('tool description (en): short with tiers, nodes, anti-nodes and end-the-tur
   await start($)
   const d = w.registered[0].description
   expect(d.length).toBeLessThanOrEqual(860)
-  for (const s of ['150k (15%)', '217k (22%)', '350k (35%)', 'Good nodes', 'Anti-nodes', 'flags nodes', 'end the turn now', 'call no more tools']) {
+  for (const s of ['136k (14%)', '184k (18%)', '350k (35%)', 'Good nodes', 'Anti-nodes', 'flags nodes', 'end the turn now', 'call no more tools']) {
     expect(d).toContain(s)
   }
   expect(d.replace(/[→·]/g, '')).not.toMatch(NON_ASCII)
@@ -1787,7 +1838,7 @@ test('detectNode: ignores errors and subagents', () => {
   expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'weak' })
 })
 
-testZh('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
+testZhLegacy('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
   const w = engine(on, { tokens: 190_000, window: 1_000_000 })
   await start($)
   await turnStart($, 't1')
@@ -1991,7 +2042,7 @@ test('endsWithQuestion: last paragraph outside fenced code, ? or fullwidth ?', (
   expect(endsWithQuestion('  \n')).toBe(false)
 })
 
-testZh('self-check: a turn ending with a question below the node tier is skipped, above it still asks', async ($, on) => {
+testZhLegacy('self-check: a turn ending with a question below the node tier is skipped, above it still asks', async ($, on) => {
   const w = engine(on, { tokens: 200_000, window: 1_000_000 })
   withProject(w, 87_000)
   await start($)
@@ -2015,7 +2066,7 @@ testZh('self-check: a turn ending with a question below the node tier is skipped
   expect(w.submits.length).toBe(2)
 })
 
-testZh('self-check: a running main-loop agent below the node tier skips; a subagent child, a finished agent or a failing list do not', async ($, on) => {
+testZhLegacy('self-check: a running main-loop agent below the node tier skips; a subagent child, a finished agent or a failing list do not', async ($, on) => {
   const w = engine(on, { tokens: 200_000, window: 1_000_000 })
   withProject(w, 87_000)
   await start($)
@@ -2046,7 +2097,7 @@ testZh('self-check: a running main-loop agent below the node tier skips; a subag
   expect(w.submits.length).toBe(2)
 })
 
-testZh('self-check: a work turn without a node signal asks', async ($, on) => {
+testZhLegacy('self-check: a work turn without a node signal asks', async ($, on) => {
   // Work-block tier C(8) = 253k at P = 90k.
   const w = engine(on, { tokens: 260_000, window: 1_000_000 })
   await start($)
@@ -2144,7 +2195,7 @@ test('self-check: disabled by turnEndCheck=false', { options: { language: 'zh', 
   expect(w.submits).toEqual([])
 })
 
-testZh('topic switch: hint added as soon as the gate opens', async ($, on) => {
+testZhLegacy('topic switch: hint added as soon as the gate opens', async ($, on) => {
   const w = engine(on, { tokens: 140_000, window: 1_000_000 })
   await start($)
   await userPrompt($, '换个需求')
@@ -2208,7 +2259,7 @@ test('configFrom: autoNodes and turnEndCheck default on, accept booleans and str
   expect(configFrom({ autoNodes: 'true' }).autoNodes).toBe(true)
 })
 
-test('tool description: tiers come from config', { options: { floorPct: 20 } }, async ($, on) => {
+test('tool description: tiers come from config', { options: { ...LEGACY, floorPct: 20 } }, async ($, on) => {
   const w = engine(on)
   await start($)
   const d = w.registered[0].description
@@ -2327,7 +2378,7 @@ testZh('profile: unreadable file is left alone and never throws', async ($, on) 
 const withProject = (w: W, p: number, n = 3) =>
   w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: { '/': { p, n } } }))
 
-testZh('gate: P=87k denies 140k, accepts 150k', async ($, on) => {
+testZhLegacy('gate: P=87k denies 140k, accepts 150k', async ($, on) => {
   const w = engine(on, { tokens: 140_000, window: 1_000_000 })
   withProject(w, 87_000)
   await start($)
@@ -2337,7 +2388,7 @@ testZh('gate: P=87k denies 140k, accepts 150k', async ($, on) => {
   expect(String((await call($, HANDOFF)).result)).toContain('已排队')
 })
 
-testZh('self-check: work turn below C(8) is quiet, above fires', async ($, on) => {
+testZhLegacy('self-check: work turn below C(8) is quiet, above fires', async ($, on) => {
   const w = engine(on, { tokens: 200_000, window: 1_000_000 })
   withProject(w, 87_000)
   await start($)
@@ -2357,7 +2408,7 @@ testZh('self-check: work turn below C(8) is quiet, above fires', async ($, on) =
   expect(w.submits[0].text).toContain('上一轮做完了一整块工作')
 })
 
-testZh('self-check: weak node needs C(10), strong needs floor', async ($, on) => {
+testZhLegacy('self-check: weak node needs C(10), strong needs floor', async ($, on) => {
   const w = engine(on, { tokens: 200_000, window: 1_000_000 })
   withProject(w, 87_000)
   await start($)
@@ -2378,7 +2429,7 @@ testZh('self-check: weak node needs C(10), strong needs floor', async ($, on) =>
   expect(w.submits.length).toBe(2)
 })
 
-testZh('nudge: starts at C(10), urgent at 350k', async ($, on) => {
+testZhLegacy('nudge: starts at C(10), urgent at 350k', async ($, on) => {
   const w = engine(on)
   withProject(w, 87_000)
   await start($)
@@ -2392,7 +2443,7 @@ testZh('nudge: starts at C(10), urgent at 350k', async ($, on) => {
 })
 
 test('nudgeLevel: absolute tiers and step', () => {
-  const t = thresholds(87_000, 1_000_000, DEFAULTS)
+  const t = thresholds(87_000, 1_000_000, LEGACY_CFG)
   expect(nudgeLevel(212_000, undefined, t, 50_000)).toBe('none')
   expect(nudgeLevel(214_000, undefined, t, 50_000)).toBe('soft')
   expect(nudgeLevel(250_000, 214_000, t, 50_000)).toBe('none')
@@ -2430,7 +2481,7 @@ testZh('pSample: zero-usage and subagent steps ignored', async ($, on) => {
   expect(w.log().filter(l => l.result === 'p-sample').length).toBe(1)
 })
 
-testZh('heavy harness note fires once', async ($, on) => {
+testZhLegacy('heavy harness note fires once', async ($, on) => {
   const w = engine(on)
   withProject(w, 200_000)
   await start($)
@@ -2442,7 +2493,7 @@ testZh('heavy harness note fires once', async ($, on) => {
   expect(await ctxOf($)).toBe('')
 })
 
-test('tool description: shows absolute tiers for the current P', async ($, on) => {
+test('tool description: shows absolute tiers for the current P', { options: LEGACY }, async ($, on) => {
   const w = engine(on)
   withProject(w, 87_000)
   await start($)
@@ -2511,7 +2562,7 @@ test('session.start: a throwing usage read still registers compact_now and calls
 const describeTool = ($: Dollar) =>
   $.tool.describe({ tool: TOOL_FULL, description: 'engine text', provider: { plugin: 'self-compact', tier: 'user' } } as never) as Promise<{ description: string; breakPromptCache?: boolean }>
 
-test('tool.describe: answers with tiers for the current P and does not break the prompt cache', async ($, on) => {
+test('tool.describe: answers with tiers for the current P and does not break the prompt cache', { options: LEGACY }, async ($, on) => {
   const w = engine(on)
   withProject(w, 87_000)
   await start($)
@@ -2592,7 +2643,7 @@ test('first description: usage unavailable at start falls back to the window pro
   expect(w2).toBe(1)
 })
 
-test('first description: no reading and no saved window use the reference window', async ($, on) => {
+test('first description: no reading and no saved window use the reference window', { options: LEGACY }, async ($, on) => {
   const w = engine(on, W400)
   withProject(w, 87_000)
   w.fail.usage = true
@@ -3794,16 +3845,16 @@ test('exitResumeRate: unknown below 10 exits, resumed / n after, capped at 1', (
 })
 
 test('thresholds: the exit tier is the floor without a resume rate, and 0.5 or 1 weigh the cold break-even', () => {
-  const t = thresholds(103_000, 1_000_000, DEFAULTS)
+  const t = thresholds(103_000, 1_000_000, LEGACY_CFG)
   expect(t.exit).toBe(t.floor)
-  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0.5).exit).toBe(callsToTokens(20, 103_000, 105_000))
-  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(callsToTokens(40, 103_000, 105_000))
-  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 1).exit).toBe(t.cold)
+  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 0.5).exit).toBe(callsToTokens(20, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 1).exit).toBe(callsToTokens(40, 103_000, 105_000))
+  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 1).exit).toBe(t.cold)
   // Never resumed: two calls of payback, so the tier runs up to urgent.
-  expect(thresholds(103_000, 1_000_000, DEFAULTS, 1_000_000, 0).exit).toBe(t.urgent)
+  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 0).exit).toBe(t.urgent)
 })
 
-test('exit gate: with no exit data it is the floor', async ($, on) => {
+test('exit gate: with no exit data it is the floor', { options: LEGACY }, async ($, on) => {
   const below = await exitAt($, on, 149_000)
   expect(below.exits).toEqual(['composer'])
   expect(below.submits).toEqual([])

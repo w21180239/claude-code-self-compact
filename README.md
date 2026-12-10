@@ -65,14 +65,14 @@ After that there is nothing to run. Claude decides when to call the tool.
 
 Two layers. The plugin enforces a floor. Claude decides everything above it, guided by the tool description and by nudges.
 
-The plugin derives every threshold from P, the learned post-compact size (see the [cost model](#cost-model)). It refuses a call below the floor, `max(C(floorCalls), floorPct x window)`, where `C(floorCalls)` is the size at which compacting pays back within 20 later calls. With P = 87k the floor is 147k; on a heavy setup it rises with P. Every tier is capped at the urgent size, `min(urgentK x 1k, 80% of the auto-compact limit)`, so a small window still opens the tool. Every tier is then raised to at least `P + 25k`, so a compaction always frees 25k or more and the context cannot re-trip a tier right after it.
+The plugin derives every threshold from P, the learned post-compact size (see the [cost model](#cost-model)). It refuses a call below the floor, `max(C(floorCalls), floorPct x window)`, where `C(floorCalls)` is the size at which compacting pays back within 40 later calls. With P = 89k the floor is 135k; on a heavy setup it rises with P. Every tier is capped at the urgent size, `min(urgentK x 1k, 80% of the auto-compact limit)`, so a small window still opens the tool. Every tier is then raised to at least `P + 25k`, so a compaction always frees 25k or more and the context cannot re-trip a tier right after it.
 
 | Context | Behavior |
 | --- | --- |
-| below the floor (`C(20)`) | denied by the plugin; a user-requested call asks the user to confirm |
-| cold tier (`C(40)`) to the floor | passes only with `cold_next: true`, with no dialog |
-| floor to node (`C(10)`) | big phase handoffs only (spec to plan, plan to implementation, MR up to review) |
-| node (`C(10)`) and up | any clean node |
+| below the floor (`C(40)`) | denied by the plugin; a user-requested call asks the user to confirm |
+| cold tier (`C(60)`) to the floor | passes only with `cold_next: true`, with no dialog |
+| floor to node (`C(20)`) | big phase handoffs only (spec to plan, plan to implementation, MR up to review) |
+| node (`C(20)`) and up | any clean node |
 | node, then every 5% | nudge |
 | urgent (350k or 80% of the auto-compact limit) and up | nudge wording escalates: compact at the next safe step |
 
@@ -97,6 +97,7 @@ Anti-nodes, where Claude is told not to compact:
 - Mid polling, retrying, editing or a debug loop.
 - The API just returned an error, or Claude is waiting for you to log in or dismiss a dialog.
 - A background agent's result arrived and has not been read.
+- Nothing is left to do: the task is finished and reported, so the compaction would be paid for and never used.
 
 The plugin checks one of these itself: if the last tool call was `AskUserQuestion`, the request is denied.
 
@@ -120,7 +121,7 @@ The plugin renders it to `handoff-<n>.md`, adds your original request (saved onc
 
 **Compactions the plugin did not start.** An idle or automatic compaction (or a bare `/compact`) has no handoff behind it, so the plugin passes fallback instructions: a generic preamble, your language rules, the hot-skill line, your original request, and the standing orders and pending items of this session's last handoff, if there was one. Text you type after `/compact` is never replaced. The log records each as `external`, with `trigger` and `injected`.
 
-**Idle compaction below the cold tier.** The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier it costs more than it saves: the context after compaction is still about P, so the next request pays the rewrite either way. With `idleColdGate` on (default), the plugin skips a main-session `auto` compaction while the context is below the cold tier and logs `external` with `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier (the cold tier is capped at the urgent tier, at most 80% of the limit), so it is never skipped; `/compact`, `precompute`, plugin and subagent compactions pass too, and a context size that cannot be read does not skip. Set `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` near the cold tier (for example 135000 with P = 103k and F = 105k) so the engine does not even try below it; the plugin gate keeps tracking the learned P.
+**Idle compaction below the cold tier.** The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier it costs more than it saves: the context after compaction is still about P, so the next request pays the rewrite either way. With `idleColdGate` on (default), the plugin skips a main-session `auto` compaction while the context is below the cold tier and logs `external` with `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier (the cold tier is capped at the urgent tier, at most 80% of the limit), so it is never skipped; `/compact`, `precompute`, plugin and subagent compactions pass too, and a context size that cannot be read does not skip. Set `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` near the cold tier (for example 135000 with P = 103k and F = 170k) so the engine does not even try below it; the plugin gate keeps tracking the learned P.
 
 `language` carries your per-channel language rules: `chat` (the conversation language as you set it) and `outputs` (one rule per channel in your words, e.g. "code/commit/PR: English"). The field is required in the schema but a missing one never blocks a compaction. Per field, what the call gives wins, then the rules inherited from the previous compaction of this session, then (for `chat` only) the language detected from your last 5 real messages (Chinese when CJK characters are at least 30% of the non-space text, else English; the plugin's own prompts are ignored). The merged rules go first in `handoff-<n>.md` under "Language rules", the compact instructions tell the summarizer to write in the chat language and copy each rule verbatim as the summary's first section, and the first line of the continuation prompt is the rule line (`Chat: Chinese | code/commit/PR: English | ...`). For the first 3 real prompts and the first 3 text tool results after a compaction the plugin also appends that line to the context; plugin-submitted prompts and slash commands do not count. The rules are kept across compactions and dropped with the conversation.
 
@@ -132,15 +133,15 @@ After compaction the same standing orders and pending items arrive again, verbat
 
 A compaction costs tokens and time: it generates a summary and re-caches what remains. It pays off when enough calls follow at the smaller size.
 
-Assumptions: relative to the input price, cache read is 0.1x, 1-hour cache write 2x and output 5x. One compaction costs about `F + 0.1 x C` input-token equivalents, where `F` is `compactCostK` (default 105k, a conservative fixed estimate for generating the summary and re-caching) and `0.1 x C` is the cache read of the context being compacted. Not compacting costs `0.1 x (C - P)` more on every later call, where `C` is the current context and `P` is the post-compact size. Compacting at `C` pays back within `N` calls when `N x 0.1 x (C - P) >= F + 0.1 x C`, which gives `C(N) = (10 x F + N x P) / (N - 1)`.
+Assumptions: relative to the input price, cache read is 0.1x, 1-hour cache write 2x and output 5x. One compaction costs about `F + 0.1 x C` input-token equivalents, where `F` is `compactCostK` (default 170k, measured: the first request after a compaction writes about 77k to cache at 2x instead of reading it at 0.1x, plus a summary of about 5k output tokens at 5x) and `0.1 x C` is the cache read of the context being compacted. Not compacting costs `0.1 x (C - P)` more on every later call, where `C` is the current context and `P` is the post-compact size. Compacting at `C` pays back within `N` calls when `N x 0.1 x (C - P) >= F + 0.1 x C`, which gives `C(N) = (10 x F + N x P) / (N - 1)`.
 
-| P (post-compact size) | C(8) | C(10) | C(20) |
-| --- | --- | --- | --- |
-| 65k | 224k | 189k | 124k |
-| 87k | 249k | 213k | 147k |
-| 120k | 287k | 250k | 182k |
+| P (post-compact size) | C(15) | C(20) | C(40) | C(60) |
+| --- | --- | --- | --- | --- |
+| 65k | 191k | 158k | 110k | 95k |
+| 89k | 217k | 183k | 135k | 119k |
+| 120k | 250k | 216k | 167k | 151k |
 
-**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed), not compacting means rewriting the whole context once at 2x cache write, the price of 20 cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 105k the floor `C(20)` is 164k and the cold tier `C(40)` is 133k. Only `compact_now` calls with `cold_next: true` and the idle-compaction gate below use it.
+**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed), not compacting means rewriting the whole context once at 2x cache write, the price of 20 cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 170k the floor `C(40)` is 149k and the cold tier `C(60)` is 134k. Only `compact_now` calls with `cold_next: true` and the idle-compaction gate below use it.
 
 Where P comes from: the first main step after each compaction is a real measurement of the post-compact size, stored in `~/.claude/self-compact/profile.json` as an exponentially weighted average (alpha 0.3) per project and globally. A sample more than 50% away from the average is an outlier and moves it less (alpha 0.1); three outliers in a row in the same direction reset the average to their mean. An estimate is trusted from 3 samples. Until then P falls back in order to this session's sample, the project's estimate, the global estimate, then the session baseline plus 25k (the baseline is 65k when unknown, so P = 90k). `afterPct` in `log.jsonl` is the size the compaction reported, which is the summary; `pSample` is the measured size of the first real request after it.
 
@@ -154,11 +155,11 @@ Set the options through the plugin settings (`userConfig` in `plugin.json`), for
 | --- | --- | --- |
 | `language` | en | `en` or `zh`: language of the tool description, denials, toasts, nudges and continuation prompt; any other value falls back to `en` |
 | `floorPct` | 0 | extra floor as a percent of the auto-compact limit; the floor is the larger of this and the `floorCalls` size |
-| `floorCalls` | 20 | floor = the context where compacting pays back within this many later calls (see [cost model](#cost-model)); at least 2 |
-| `nodeCalls` | 10 | node tier: any clean node is allowed from the size that pays back within this many calls |
-| `workCalls` | 8 | work tier: the turn-end self-check treats a work block as a node from this payback size |
+| `floorCalls` | 40 | floor = the context where compacting pays back within this many later calls (see [cost model](#cost-model)); at least 2 |
+| `nodeCalls` | 20 | node tier: any clean node is allowed from the size that pays back within this many calls |
+| `workCalls` | 15 | work tier: the turn-end self-check treats a work block as a node from this payback size |
 | `urgentK` | 350 | urgent tier in thousand tokens, capped at 80% of the auto-compact limit (`autoCompactWindow`, else the model window); every other tier is clamped to it (minimum 50), then raised to at least P + 25k |
-| `compactCostK` | 105 | fixed cost of one compaction in thousand tokens (summary plus re-caching); minimum 1 |
+| `compactCostK` | 170 | fixed cost of one compaction in thousand tokens (summary plus re-caching); minimum 1 |
 | `nudgeStepPct` | 5 | gap between nudges |
 | `hotWindow` | 20 | a skill used within this many main requests is hot at compaction (minimum 1) |
 | `refInlineK` | 2 | a skill reference of at most this many thousand tokens (4 characters per token) is inlined into the resume message; 0 lists every ref by path |

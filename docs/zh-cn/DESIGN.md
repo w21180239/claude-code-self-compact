@@ -46,10 +46,10 @@ Claude 判断到了节点
 
 `tokens < floor` 时插件拒绝调用。各档都由 P（学到的压后大小）和下文成本模型的回本公式推出：
 
-- floor = `max(C(floorCalls), floorPct x window)`，默认 `floorCalls` 20、`floorPct` 0
+- floor = `max(C(floorCalls), floorPct x window)`，默认 `floorCalls` 40、`floorPct` 0
 - cold = `C(floorCalls + 20)`，下一次请求必然缓存已冷时的下限（见成本模型）
-- node = `C(nodeCalls)`，`nodeCalls` 10
-- work = `C(workCalls)`，`workCalls` 8
+- node = `C(nodeCalls)`，`nodeCalls` 20
+- work = `C(workCalls)`，`workCalls` 15
 - urgent = `min(urgentK x 1k, 0.8 x limit)`，`urgentK` 350；limit 是引擎的自动压缩点（`autoCompactWindow`，未设则为窗口）。显示的百分比都按 limit 算，与 /context 和状态栏一致；floorPct 也按 limit 算
 
 floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档收拢，工具仍能打开。截顶之后每一档再抬到至少 `P + 25k`（`MIN_GAIN_K`），保证一次压缩至少释放 25k，压完不会立刻再触发某一档。低于下限拒绝，除非调用带 `user_requested: true`（用户自己要求压缩）：这时用 `$.ui.ask` 弹二选一，只有「现在压缩」放行（日志 `gate:confirmed`；其他回答记 `denied:declined` 并记下回答；ask 被拒（弹窗被关、无人可问、被其他 hook 拦下）记 `denied:ask-failed` 并记下错误，同时让模型建议用户输入 `/compact`）；下限到节点档只放行大阶段交接；节点档起任何干净节点都可压；紧急档起提醒要求在下一个安全步骤压。带 `cold_next: true` 的调用（下一次请求在一小时之后）改按 `cold` 而非 `floor` 放行：冷启动档及以上直接通过且不弹窗，无人值守的会话不会卡在对话框上；低于它则拒绝，理由点明冷启动档（`user_requested` 不会把这个拒绝变成弹窗）。`queued` 和 `denied:*` 日志行带 `cold: true`。
@@ -58,17 +58,17 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 ### 成本模型
 
-相对输入单价：cache read 0.1 倍、1 小时 cache write 2 倍、output 5 倍。一次压缩约 `F + 0.1 x C`（输入 token 当量），`F` 即 `compactCostK`（默认 105k，生成摘要加重新缓存的保守固定估计），`0.1 x C` 是读被压缩上下文的 cache read。不压缩则之后每次调用多花 `0.1 x (C - P)`，`C` 是当前上下文，`P` 是压后大小。`N` 次调用内回本的条件是 `N x 0.1 x (C - P) >= F + 0.1 x C`：
+相对输入单价：cache read 0.1 倍、1 小时 cache write 2 倍、output 5 倍。一次压缩约 `F + 0.1 x C`（输入 token 当量），`F` 即 `compactCostK`（默认 170k，实测：压缩后第一次请求要按 2 倍价把约 77k 写入缓存，而不是按 0.1 倍读取，另加约 5k output tokens 的摘要，按 5 倍价），`0.1 x C` 是读被压缩上下文的 cache read。不压缩则之后每次调用多花 `0.1 x (C - P)`，`C` 是当前上下文，`P` 是压后大小。`N` 次调用内回本的条件是 `N x 0.1 x (C - P) >= F + 0.1 x C`：
 
 `C(N) = (10 x F + N x P) / (N - 1)`
 
-| P | C(8) | C(10) | C(20) |
-| --- | --- | --- | --- |
-| 65k | 224k | 189k | 124k |
-| 87k | 249k | 213k | 147k |
-| 120k | 287k | 250k | 182k |
+| P | C(15) | C(20) | C(40) | C(60) |
+| --- | --- | --- | --- | --- |
+| 65k | 191k | 158k | 110k | 95k |
+| 89k | 217k | 183k | 135k | 119k |
+| 120k | 250k | 216k | 167k | 151k |
 
-**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 105k 时，下限 `C(20)` 为 164k，冷启动档 `C(40)` 为 133k。`compact_now` 在 `cold_next: true` 时使用（见门槛一节），空闲压缩门也使用它（见「插件未发起的压缩」）。
+**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过：收工，或退出后很晚才恢复）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 `2 / 0.1 = 20` 次 cache read。此时的回本点是 `C(floorCalls + 20)`：P = 103k、F = 170k 时，下限 `C(40)` 为 149k，冷启动档 `C(60)` 为 134k。`compact_now` 在 `cold_next: true` 时使用（见门槛一节），空闲压缩门也使用它（见「插件未发起的压缩」）。
 
 **学习 P。** 每次压缩后的第一个主轮请求测得真实压后大小（`log.jsonl` 的 `pSample`；`afterPct` 是压缩上报的摘要大小，不是下一个请求的大小）。`~/.claude/self-compact/profile.json` 按项目和全局各存一份指数加权平均（alpha 0.3）。与均值相差超过 50% 的样本是离群点，以 alpha 0.1 更新；同方向连续 3 个离群点把均值重置为它们的平均（n = 3）。n >= 3 才被信任。回退顺序：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知取 65k，即 90k）。工具只在会话开始时注册一次；`tool.describe` 钩子按当前 P 渲染描述，分层以 tokens 表示，每学到一个样本就让缓存的描述失效。引擎在下一次压缩时发送新文本，所以描述比新学到的 P 滞后一次压缩，prompt cache 得以保留（不设 `breakPromptCache`）。分层和所有百分比的基准是压缩窗口，与 `/context` 一致（按模型的 `autoCompactWindow`，例如 1M 模型上的 400k）。首次渲染时它就已知：`session.start` 在注册工具前读一次 usage，与 300 ms 超时竞速，错误吞掉（describe 钩子本身从不读 usage）。这次读取没赶上时，用该模型 id 上次见到的 `{ window, limit }`（`profile.json` 的 `models`，任一步读到不同组合就刷新）顶替，只有从未见过的模型才回退到 1M 的参照窗口。之后某一步读到不同的窗口或上限（`/model` 切换、设置变更）时，描述会像学到新 P 一样失效一次。
 
@@ -110,6 +110,9 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 - API 刚报错。
 - 在等手动登录或弹窗。
 - 后台 agent 的结果已到但还没读。
+- 已无后续任务：任务已完成并汇报。
+
+最后一条来自插件自己的日志：67 次回合末自检中有 41 次被拒，原因是 worker 已汇报完毕、没有后续工作。
 
 插件只机械检查一个反节点：最后一次工具调用是 `AskUserQuestion`。其余靠 Claude 判断，依据是工具描述。
 
@@ -125,7 +128,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 
 **插件未发起的压缩。** 三周日志里 391 次主会话压缩中有 112 次是空闲或自动触发且不带指令，summarizer 没有交接单可循。对触发方不是 `plugin`（auto、manual、`precompute`）且 `instructions` 为空的主会话 `session.compact`，插件补一份兜底指令：通用前言（并非在节点上发起；用户指令逐字保留；列出未完成事项、后台任务和未回答的问题；路径、命令、报错和 ID 原样照抄；以「下一步」收尾）、语言约定、热 skill 行、已保存的最初需求，以及本会话此前排过交接单时该交接单的 `standing_orders` 和 `pending` 原文。同样受 8,000 字符上限约束（先去掉最初需求，再从末尾裁 `pending`）。`/compact` 后手敲的文字不会被替换，subagent 的压缩原样放行。每次这类压缩都记一行 `external`，带 `trigger` 和是否 `injected`。
 
-**冷启动档以下的空闲压缩。** 引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。上下文低于冷启动档时，这次压缩得不偿失：压缩后上下文仍约为 P，下一次请求照样要付重写的钱。`idleColdGate` 开启（默认）时，主会话的 `auto` 压缩在上下文低于冷启动档时被插件跳过，并记一行 `external`，带 `skipped: true` 和 `pct`。阈值触发的 auto-compact 远高于冷启动档（冷启动档以紧急档为上限，最多为上限的 80%），因此不会被跳过；`/compact`、`precompute`、插件和 subagent 的压缩同样放行，读不到上下文大小时也不跳过。建议把 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 设在冷启动档附近（例如 P = 103k、F = 105k 时设 135000），引擎在此以下就不会尝试；插件的门槛继续跟踪学到的 P。
+**冷启动档以下的空闲压缩。** 引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。上下文低于冷启动档时，这次压缩得不偿失：压缩后上下文仍约为 P，下一次请求照样要付重写的钱。`idleColdGate` 开启（默认）时，主会话的 `auto` 压缩在上下文低于冷启动档时被插件跳过，并记一行 `external`，带 `skipped: true` 和 `pct`。阈值触发的 auto-compact 远高于冷启动档（冷启动档以紧急档为上限，最多为上限的 80%），因此不会被跳过；`/compact`、`precompute`、插件和 subagent 的压缩同样放行，读不到上下文大小时也不跳过。建议把 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 设在冷启动档附近（例如 P = 103k、F = 170k 时设 135000），引擎在此以下就不会尝试；插件的门槛继续跟踪学到的 P。
 
 ## 语言约定
 
@@ -161,7 +164,7 @@ floor、node、work 都被 urgent 截顶，所以小窗口里各档向紧急档�
 | 压缩被跳过或抛错 | 每 2 秒重试，最多 5 次，下一个主轮结束再试一次，仍失败则放弃，弹 toast，并在 Claude 的下一个工具结果或 prompt 里附上说明。 |
 | subagent、普通 `-p`、一次性定时任务 | 拒绝，不提醒。 |
 
-插件通过 `ORCA_STRUCTURED_SESSION=1` 和非空的 `ORCA_AGENT_SESSION_ID` 识别 Orca 聊天。聊天沿用相同的 token 门槛和队列，交互确认框仅在 TUI 可用。SDK 引擎在命令轮次内执行压缩，因此执行器使用 `$.command.run({ command: 'compact', args: instructions })`。插件以匹配的主会话 `session.compact` 结果确认压缩成功并读取 token 数，再用 `$.prompt.submit` 发送续接消息。若更早的插件吞掉了该事件，则以对话消息数比命令执行前变少确认成功。命令已跑完的其他结果（包括 “Not enough messages to compact.” 这类 skip）都是终局：请求直接放弃、不重试，一次请求只提交一次 `/compact`。只有 `$.command.run` 被拒绝（什么都没执行）时才走重试流程。
+插件通过 `ORCA_STRUCTURED_SESSION=1` 和非空的 `ORCA_AGENT_SESSION_ID` 识别 Orca 聊天。聊天沿用相同的 token 门槛和队列，交互确认框仅在 TUI 可用。SDK 引擎在命令轮次内执行压缩，因此执行器使用 `$.command.run({ command: 'compact', args: instructions })`。插件以匹配的主会话 `session.compact` 结果确认压缩成功并读取 token 数，再用 `$.prompt.submit` 发送续接消息。钩子匹配非 `auto` 的主会话 `session.compact`，只要其指令包含交接单即可，因为引擎可能会包装命令参数。若更早的插件吞掉了该事件，则以对话消息数比命令执行前变少、或上下文至少缩小 25k 确认成功。命令已跑完却没有任何回执时，记为 `done` 并带 `unconfirmed: true`，续接消息照样发一次：0.13.1 中 42 次这样的运行实际都压缩成功了，按失败处理会让聊天停在那里、没有续接。未确认的运行之后，下一个 P 样本只有比命令执行前至少小 25k 才会被学习。钩子报告的 skip（如 “Not enough messages to compact.”）直接放弃；已跑完的命令都不重试，一次请求只提交一次 `/compact`。只有 `$.command.run` 被拒绝（什么都没执行）时才走重试流程。
 
 `compact_now` 不等待压缩完成。引擎拒绝在轮次进行中调用 compact，所以 handler 只做门槛检查、落盘、排队、返回。
 

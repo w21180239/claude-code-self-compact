@@ -61,10 +61,10 @@ All per-conversation state (queue, baseline, counters, pending notes) is reset a
 
 The plugin refuses the call when `tokens < floor`. Every tier is derived from P, the learned post-compact size, and the payback formula in the cost model below:
 
-- floor = `max(C(floorCalls), floorPct x window)`, with `floorCalls` 20 and `floorPct` 0 by default
+- floor = `max(C(floorCalls), floorPct x window)`, with `floorCalls` 40 and `floorPct` 0 by default
 - cold = `C(floorCalls + 20)`, the floor for a next request that is certain to be cache-cold (see Cost model)
-- node = `C(nodeCalls)`, `nodeCalls` 10
-- work = `C(workCalls)`, `workCalls` 8
+- node = `C(nodeCalls)`, `nodeCalls` 20
+- work = `C(workCalls)`, `workCalls` 15
 - urgent = `min(urgentK x 1k, 0.8 x limit)`, `urgentK` 350; limit is the engine's auto-compact point (`autoCompactWindow`, else the window). Every percent shown is of limit, as in /context and the status line; floorPct is of limit too
 
 Floor, node and work are each capped at urgent, so on a small window the tiers collapse toward the urgent size and the tool still opens. After capping, every tier is raised to at least `P + 25k` (`MIN_GAIN_K`), so a compaction always frees 25k or more and the context cannot re-trip a tier right after it. Below the floor the call is denied, unless it carries `user_requested: true` (the user asked for the compaction): then `$.ui.ask` shows the user a two-option dialog, and only "Compact now" passes (logged `gate:confirmed`; any other answer is `denied:declined` with the answer logged; a rejected ask (dismissed, no one to ask, a hook in the way) is `denied:ask-failed` with its error, and the model is told to suggest `/compact`); from floor to node only a major phase handoff passes; from node any clean node passes; from urgent the nudge says to compact at the next safe step. A call with `cold_next: true` (the next request comes after more than an hour) is gated at `cold` instead of `floor`: it passes from the cold tier up with no dialog, so an unattended session never blocks, and below it the call is denied with a reason that names the cold tier (`user_requested` does not turn that denial into a dialog). Logged as `cold: true` on the `queued` and `denied:*` rows.
@@ -73,17 +73,17 @@ Floor, node and work are each capped at urgent, so on a small window the tiers c
 
 ### Cost model
 
-Relative to the input price: cache read 0.1x, 1-hour cache write 2x, output 5x. One compaction costs about `F + 0.1 x C` input-token equivalents, where `F` is `compactCostK` (default 105k, a conservative fixed estimate of generating the summary and re-caching) and `0.1 x C` is the cache read of the context being compacted. Not compacting costs `0.1 x (C - P)` more on every later call, with `C` the current context and `P` the post-compact size. Compacting pays back within `N` calls when `N x 0.1 x (C - P) >= F + 0.1 x C`:
+Relative to the input price: cache read 0.1x, 1-hour cache write 2x, output 5x. One compaction costs about `F + 0.1 x C` input-token equivalents, where `F` is `compactCostK` (default 170k, measured: the first request after a compaction writes about 77k to cache at 2x instead of reading it at 0.1x, plus a summary of about 5k output tokens at 5x) and `0.1 x C` is the cache read of the context being compacted. Not compacting costs `0.1 x (C - P)` more on every later call, with `C` the current context and `P` the post-compact size. Compacting pays back within `N` calls when `N x 0.1 x (C - P) >= F + 0.1 x C`:
 
 `C(N) = (10 x F + N x P) / (N - 1)`
 
-| P | C(8) | C(10) | C(20) |
-| --- | --- | --- | --- |
-| 65k | 224k | 189k | 124k |
-| 87k | 249k | 213k | 147k |
-| 120k | 287k | 250k | 182k |
+| P | C(15) | C(20) | C(40) | C(60) |
+| --- | --- | --- | --- | --- |
+| 65k | 191k | 158k | 110k | 95k |
+| 89k | 217k | 183k | 135k | 119k |
+| 120k | 250k | 216k | 167k | 151k |
 
-**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed: end of the work day, or an exit followed by a late resume), not compacting means rewriting the whole context once at the 2x cache-write price, which equals `2 / 0.1 = 20` cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 105k, the floor `C(20)` is 164k and the cold tier `C(40)` is 133k. `compact_now` takes it on `cold_next: true` (see Gate), and the idle-compaction gate uses it (see Compactions the plugin did not start).
+**Cold tier.** When the next request is certain to be cache-cold (the 1-hour TTL has passed: end of the work day, or an exit followed by a late resume), not compacting means rewriting the whole context once at the 2x cache-write price, which equals `2 / 0.1 = 20` cache reads. The break-even is then `C(floorCalls + 20)`: with P = 103k and F = 170k, the floor `C(40)` is 149k and the cold tier `C(60)` is 134k. `compact_now` takes it on `cold_next: true` (see Gate), and the idle-compaction gate uses it (see Compactions the plugin did not start).
 
 **Learning P.** The first main step after each compaction measures the real post-compact size (`pSample` in `log.jsonl`; `afterPct` is the summary size the compaction reported, not the size of the next request). `profile.json` under `~/.claude/self-compact/` keeps an exponentially weighted average (alpha 0.3) per project and globally. A sample more than 50% off the average is an outlier and moves it with alpha 0.1; three consecutive outliers in the same direction reset the average to their mean (n = 3). An estimate is trusted at n >= 3. Fallback order: this session's sample, the project estimate, the global estimate, then session baseline + 25k (baseline 65k when unknown, so 90k). The tool is registered once; a `tool.describe` hook renders its description with the tiers in tokens for the current P, and each learned sample invalidates the cached description. The engine sends the new text at the next compaction, so the description lags a learned P by one compaction and the prompt cache is kept (no `breakPromptCache`). The window the tiers and every percent are measured against is the compaction window, as in `/context` (per-model `autoCompactWindow`, for example 400k on a 1M model). It is known from the first render: `session.start` reads usage once, raced against 300 ms and with errors swallowed, before registering the tool (the describe hook itself never reads usage). When that read is not in time, the last `{ window, limit }` seen for the model id (`models` in `profile.json`, refreshed whenever a step reads a different pair) stands in, and only a model never seen falls back to a 1M reference window. A step that later reads a different window or limit (a `/model` switch, a settings change) invalidates the description once, like a learned P.
 
@@ -125,6 +125,9 @@ Anti-nodes, where compacting loses the most:
 - The API just returned an error.
 - Waiting on a manual login or a dialog.
 - A background agent's result arrived but has not been read.
+- Nothing is left to do: the task is finished and reported.
+
+The last one comes from the plugin's own log: 41 of 67 turn-end self-checks were declined because the worker had already reported and had no work left.
 
 The plugin checks one anti-node mechanically: the last tool call was `AskUserQuestion`. The rest is Claude's judgment, guided by the tool description.
 
@@ -140,7 +143,7 @@ Instructions are capped at 8,000 characters. Trimming order: `done`, then the ol
 
 **Compactions the plugin did not start.** In three weeks of logs 112 of 391 main-session compactions were idle or automatic and carried no instructions, so the summarizer had no handoff to follow. For a main-session `session.compact` whose trigger is not `plugin` (auto, manual, `precompute`) and whose `instructions` are empty, the plugin supplies fallback instructions: a generic preamble (not requested at a node; keep user instructions verbatim; list open items, background tasks and unanswered questions; copy paths, commands, errors and IDs exactly; end with "Next step"), the language rules, the hot-skill line, the saved original request, and, when this session queued a handoff before, that handoff's `standing_orders` and `pending` verbatim. The same 8,000-character cap applies (the request goes first, then the tail of `pending`). Text typed after `/compact` is never replaced, and subagent compactions pass through. Every such compaction logs `external` with its `trigger` and whether instructions were `injected`.
 
-**Idle compaction below the cold tier.** The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier it costs more than it saves: the context after compaction is still about P, so the next request pays the rewrite either way. With `idleColdGate` on (default), the plugin skips a main-session `auto` compaction while the context is below the cold tier and logs `external` with `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier (the cold tier is capped at the urgent tier, at most 80% of the limit), so it is never skipped; `/compact`, `precompute`, plugin and subagent compactions pass too, and a context size that cannot be read does not skip. Set `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` near the cold tier (for example 135000 with P = 103k and F = 105k) so the engine does not even try below it; the plugin gate keeps tracking the learned P.
+**Idle compaction below the cold tier.** The engine's idle compaction fires about 54 minutes after the last answer, just before the 1-hour cache TTL, with trigger `auto`. Below the cold tier it costs more than it saves: the context after compaction is still about P, so the next request pays the rewrite either way. With `idleColdGate` on (default), the plugin skips a main-session `auto` compaction while the context is below the cold tier and logs `external` with `skipped: true` and `pct`. Threshold auto-compact sits far above the cold tier (the cold tier is capped at the urgent tier, at most 80% of the limit), so it is never skipped; `/compact`, `precompute`, plugin and subagent compactions pass too, and a context size that cannot be read does not skip. Set `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` near the cold tier (for example 135000 with P = 103k and F = 170k) so the engine does not even try below it; the plugin gate keeps tracking the learned P.
 
 ## Language rules
 
@@ -176,7 +179,7 @@ After a compaction the engine re-injects the full body of every invoked skill it
 | The compact call is skipped or throws | Retry every 2 s up to 5 times, once more at the next main turn end, then give up with a toast and a note delivered to Claude on its next tool result or prompt. |
 | Subagent, ordinary `-p`, or scheduled one-shot | Denied, no nudges. |
 
-Orca structured chats are identified by `ORCA_STRUCTURED_SESSION=1` and a nonempty `ORCA_AGENT_SESSION_ID`. They use the same token gate and queue, with interactive confirmation available only in the TUI. The SDK engine runs compaction inside a command turn, so the executor uses `$.command.run({ command: 'compact', args: instructions })`. The matching main-session `session.compact` result supplies the token count and confirms success before `$.prompt.submit` sends the continuation. If an earlier plugin swallowed the event, a transcript shorter than before the command confirms success instead. Any other outcome of a command that ran, including a skip such as "Not enough messages to compact.", is final: the request gives up with no retry, so one request submits `/compact` once. Only a rejected `$.command.run`, where nothing ran, takes the retry path.
+Orca structured chats are identified by `ORCA_STRUCTURED_SESSION=1` and a nonempty `ORCA_AGENT_SESSION_ID`. They use the same token gate and queue, with interactive confirmation available only in the TUI. The SDK engine runs compaction inside a command turn, so the executor uses `$.command.run({ command: 'compact', args: instructions })`. The matching main-session `session.compact` result supplies the token count and confirms success before `$.prompt.submit` sends the continuation. The hook matches a non-`auto` main-session `session.compact` whose instructions contain the handoff, since the engine may wrap the command's args. If an earlier plugin swallowed the event, a transcript shorter than before the command, or a context at least 25k smaller, confirms success instead. A command that ran to completion with none of these receipts is logged `done` with `unconfirmed: true` and the continuation is still sent once: in 0.13.1 all 42 such runs had in fact compacted, and treating them as failures left the chat waiting with no continuation. After an unconfirmed run the next P sample is learned only if it is at least 25k below the size before the command. A skip the hook reports, such as "Not enough messages to compact.", gives up, and no command that ran is retried, so one request submits `/compact` once. Only a rejected `$.command.run`, where nothing ran, takes the retry path.
 
 `compact_now` does not await the compaction. Calling compact from inside a running turn is refused by the engine, so the handler only checks the gate, writes the file, queues, and returns.
 

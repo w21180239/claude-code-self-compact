@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0 - 2026-12-11
+
+- Changed: defaults recalibrated on 14 days of transcripts (422 main sessions, 208 `compact_now` calls). `compactCostK` 105 -> 170: the first request after a compaction writes a median 77k to cache at 2x instead of reading it, plus a summary of about 5k output tokens. `floorCalls` 20 -> 40, `nodeCalls` 10 -> 20, `workCalls` 8 -> 15: after a plugin compaction the session ran a median 127 more main calls (p25 70), so payback over more calls is the realistic horizon. At the measured median P = 89k the tiers move from cold 118k / floor 149k / node 216k / work 252k to cold 119k / floor 135k / node 183k / work 217k; urgent stays 350k. Before, 8,694 main calls (23% of all cache reads) ran at 204k or more, and the median compaction was queued at 219k.
+- Added: anti-node "nothing left to do" in the tool description. 41 of 67 turn-end self-checks were declined because the worker had already reported.
+- Fixed: in Orca structured chats a compaction that ran was reported as "/compact finished without a compaction result" (42 of 43 requests since 0.13.1, every one visible in the transcript), so no continuation was sent and the model was told it failed. The `session.compact` match now accepts wrapped instructions, a context at least 25k smaller is a receipt too, and a command that ran with no receipt resumes once, logged `done` with `unconfirmed: true`. The next P sample after an unconfirmed run is learned only if it is at least 25k below the size before the command.
+
 ## 0.13.1 - 2026-12-07
 
 - Fixed: in Orca structured chats one `compact_now` could submit `/compact` several times. When another plugin swallowed the `session.compact` event before this mod saw it, a successful compaction had no result, was treated as a failure and was retried; each retry answered "Not enough messages to compact." and the queued request survived. A command that ran to completion is now final: a shorter transcript counts as success (the continuation is sent once), any other outcome, including a skip such as "Not enough messages to compact.", gives up with no retry. Only a rejected command, where nothing ran, is retried.
