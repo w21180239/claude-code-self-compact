@@ -14,6 +14,8 @@ export type Config = {
   turnEndCheck: boolean
   exitCompact: boolean
   idleColdGate: boolean
+  idleCompact: boolean
+  idleCompactAfterMin: number
   language: Lang
   hotWindow: number
   refInlineK: number
@@ -36,6 +38,9 @@ export const DEFAULTS: Config = {
   turnEndCheck: true,
   exitCompact: true,
   idleColdGate: true,
+  idleCompact: true,
+  // Before the 1-hour cache TTL, leaving room for one model turn and the compaction.
+  idleCompactAfterMin: 50,
   language: 'en',
   hotWindow: 20,
   refInlineK: 2,
@@ -85,6 +90,7 @@ type Strings = {
   selfCheckWork: (pct: number) => string
   selfCheckLong: (pct: number) => string
   selfCheckExit: (pct: number) => string
+  idleCheck: (pct: number, minutes: number) => string
   exitInstructions: (lang: string | undefined) => string
   exitCompacting: string
   exitFailed: string
@@ -230,6 +236,11 @@ export const STRINGS: Record<Lang, Strings> = {
       `[self-compact exit] The user typed /exit; context is ${pct}%. This plugin compacts on /exit (the user's setting) so a later resume starts small, then the session exits. ` +
       `Call compact_now this turn with the handoff for the resume: unfinished work in pending, files the user may ask about in artifacts, next as how to pick up (including what to reread). ` +
       `If you skip, the plugin compacts anyway with a generic summary, which keeps less than your handoff.`,
+    idleCheck: (pct, minutes) =>
+      `[self-compact idle check] The session has been idle for about ${minutes} minutes, context ${pct}%, past the cold tier. The 1-hour prompt cache is about to expire, so the next request will most likely run cache-cold and pay for rewriting the whole context. ${CRIT.en} ` +
+      `Idle changes (1): waiting for the user's reply does not by itself keep the block open. If the answer will not need large raw text from this context, compact, and put the question (and any draft waiting for a go-ahead) in pending. Do not compact while an agent or background task is still running, or when the reply will hinge on raw text you would lose. ` +
+      `Compacting does not stop or interrupt the task: work resumes automatically right after. ` +
+      `If all three hold, call compact_now now with cold_next=true (next: how to pick up when the user comes back, or how to answer their latest message); otherwise reply with just "skip: <one-line reason>" and end.`,
     exitInstructions: lang =>
       'The user ended the session with /exit and will resume it later. Write the summary for that resume: ' +
       'keep the user\'s instructions and preferences verbatim; list open items and unanswered questions; copy file paths, commands, error strings, numbers and IDs exactly; ' +
@@ -382,6 +393,11 @@ After "Queued", end the turn now: one line, call no more tools.
       `[self-compact 退出] 用户输入了 /exit；上下文 ${pct}%。本插件在 /exit 时压缩（用户的设置），让之后 resume 从小上下文开始，压完会话退出。` +
       `本轮调用 compact_now，写好给 resume 用的交接单：没做完的工作写进 pending，用户可能会问的文件写进 artifacts，next 写回来时怎么接着做（包括要重读什么）。` +
       `如果 skip，插件仍会用通用摘要压缩，保留的内容比你的交接单少。`,
+    idleCheck: (pct, minutes) =>
+      `[self-compact 空闲自检] 会话已空闲约 ${minutes} 分钟，上下文 ${pct}%，已过冷启动档。1 小时的提示缓存快过期了，下一次请求大概率冷启动，要整段重写上下文。${CRIT.zh}` +
+      `空闲时（1）要放宽：等用户回复本身不算块没收尾。如果答案用不到当前上下文里的大段原文，就压，并把问题（以及等用户说「发」的草稿）写进 pending。有 agent 或后台任务还在跑，或者回复会依赖压缩后丢掉的原文，就不压。` +
+      `压缩不会打断任务，压完会自动接着做。` +
+      `三条都满足就现在调用 compact_now 并填 cold_next=true（next 写用户回来后怎么接着做，或怎么回应用户最新的消息）；否则只回复 skip: <一句理由> 并结束。`,
     exitInstructions: lang =>
       '用户用 /exit 结束了会话，之后会 resume。为那次 resume 写摘要：' +
       '用户的指令和偏好原话保留；列出未完成的事项和没答的问题；文件路径、命令、报错原文、数字和 ID 原样照抄；' +
@@ -623,6 +639,8 @@ export function configFrom(options: Record<string, unknown> | undefined): Config
     turnEndCheck: flag(o.turnEndCheck),
     exitCompact: flag(o.exitCompact),
     idleColdGate: flag(o.idleColdGate),
+    idleCompact: flag(o.idleCompact),
+    idleCompactAfterMin: Math.max(1, num(o.idleCompactAfterMin, DEFAULTS.idleCompactAfterMin)),
     language: o.language === 'zh' ? 'zh' : 'en',
     hotWindow: Math.max(1, Math.round(num(o.hotWindow, DEFAULTS.hotWindow))),
     refInlineK: Math.max(0, num(o.refInlineK, DEFAULTS.refInlineK)),
@@ -1326,6 +1344,11 @@ type State = {
   awaitingCheck: boolean
   checkTurn: boolean
   checkTimer?: Timer
+  // Idle check: the timer armed at each main turn end, whether the idle prompt already went out this idle period (set until a non-idle turn starts), and the turn that answers it.
+  idleTimer?: Timer
+  idleFired: boolean
+  awaitingIdle: boolean
+  idleTurn: boolean
   // Exit: /exit was held back to compact first (exit once the compaction ends), and the exit check queued, then answered.
   exitAfter: boolean
   awaitingExit: boolean
@@ -1377,6 +1400,9 @@ export const state: State = {
   idleSinceCheck: false,
   awaitingCheck: false,
   checkTurn: false,
+  idleFired: false,
+  awaitingIdle: false,
+  idleTurn: false,
   exitAfter: false,
   awaitingExit: false,
   exitTurn: false,
@@ -1435,6 +1461,7 @@ type LogLine = {
   durationMs?: number
   cold?: boolean
   kind?: string
+  idleMin?: number
   pSample?: number
   p?: number
   langSource?: string
@@ -1724,14 +1751,22 @@ async function handleCompact($: Dollar, input: Record<string, unknown>, isSub: b
   return { result: S().queued(g.pct) }
 }
 
-/** Reason and percent when the main context is below the cold tier; undefined at or above it, or when usage cannot be read (fail open). */
-async function belowColdTier($: Dollar): Promise<{ reason: string; pct?: number } | undefined> {
+// The engine's threshold auto-compact fires about this far below the limit (output reserve plus buffer), so a smaller window pulls the idle bound down with it.
+const AUTO_HEADROOM_K = 50
+
+/**
+ * Reason and percent when an engine `auto` compaction is an idle one to skip; undefined when it runs or usage cannot be read (fail open).
+ * With idleCompact the plugin's own idle check owns idle compaction, so everything below the urgent tier is skipped; else only below the cold tier.
+ */
+async function engineIdleSkip($: Dollar): Promise<{ reason: string; pct?: number } | undefined> {
   try {
     const u = await usageOf($)
     if (u.tokens === undefined || !u.window) return undefined
     const t = currentThresholds(u.window, u.limit)
-    if (u.tokens >= t.cold) return undefined
-    return { reason: `idle compaction below the cold tier (${k(u.tokens)} < ${k(t.cold)})`, pct: pctOf(u) }
+    const own = state.cfg.idleCompact
+    const bound = own ? Math.min(t.urgent, t.window - AUTO_HEADROOM_K * 1_000) : t.cold
+    if (u.tokens >= bound) return undefined
+    return { reason: `idle compaction below the ${own ? 'urgent' : 'cold'} tier (${k(u.tokens)} < ${k(bound)})`, pct: pctOf(u) }
   } catch {
     return undefined
   }
@@ -2340,6 +2375,11 @@ function resetConversation(): void {
   state.checkTurn = false
   state.checkTimer?.cancel()
   state.checkTimer = undefined
+  state.idleTimer?.cancel()
+  state.idleTimer = undefined
+  state.idleFired = false
+  state.awaitingIdle = false
+  state.idleTurn = false
   state.exitAfter = false
   state.awaitingExit = false
   state.exitTurn = false
@@ -2496,6 +2536,46 @@ async function fireSelfCheck($: Dollar, key: string, text: string): Promise<void
   void Promise.resolve($.prompt.submit({ text })).catch(() => {})
 }
 
+/** Arm the idle check at a main turn end; the engine's own idle compaction is skipped meanwhile, so this is the one path. */
+async function scheduleIdleCheck($: Dollar): Promise<void> {
+  state.idleTimer?.cancel()
+  state.idleTimer = undefined
+  if (!state.cfg.idleCompact || !state.cfg.enabled || state.idleFired || state.exitAfter) return
+  const since = await $.clock.now()
+  state.idleTimer?.cancel()
+  state.idleTimer = $.clock.after(state.cfg.idleCompactAfterMin * 60_000, () => {
+    void fireIdleCheck($, since).catch(() => {})
+  })
+}
+
+/** The idle period reached the timer: submit one prompt if a compaction could still pay off. Never a second one in the same period. */
+async function fireIdleCheck($: Dollar, since: number): Promise<void> {
+  state.idleTimer = undefined
+  const quiet = () => !state.busy && state.pending === undefined && !state.compacting && !state.exitAfter
+  if (!state.cfg.idleCompact || !state.cfg.enabled || !quiet()) return
+  if (!state.interactive && !state.orcaChat) return
+  if ((await $.env.get('DISABLE_COMPACT')) === '1') return
+  const u = await usageOf($)
+  if (u.tokens === undefined || !u.window) return
+  // Below the cold tier a cold next request is cheaper than compacting.
+  if (u.tokens < currentThresholds(u.window, u.limit).cold) return
+  // A list that cannot be read counts as none; the model decides.
+  if (await mainAgentsRunning($)) return
+  const minutes = Math.round(((await $.clock.now()) - since) / 60_000)
+  const pct = pctOf(u) ?? 0
+  if (!quiet()) return
+  state.idleFired = true
+  state.awaitingCheck = true
+  state.awaitingIdle = true
+  await logLine($, { result: 'idle-check', pct, idleMin: minutes })
+  const text = S().idleCheck(pct, minutes)
+  // Not awaited: submit resolves only once the next turn starts.
+  void Promise.resolve($.prompt.submit({ text })).catch(() => {
+    state.awaitingCheck = false
+    state.awaitingIdle = false
+  })
+}
+
 /** Hint for a human prompt: a new block of work starts here, compact first if the previous one is closed. */
 async function topicHint($: Dollar): Promise<string | undefined> {
   const g = await triggerGate($)
@@ -2577,6 +2657,12 @@ export const register: Register = (on, options) => {
       state.awaitingExit = false
       state.checkTimer?.cancel()
       state.checkTimer = undefined
+      // Any new turn ends the idle period; the turn that answers the idle prompt keeps it, so a skip is final until the next real turn.
+      state.idleTimer?.cancel()
+      state.idleTimer = undefined
+      state.idleTurn = state.awaitingIdle
+      state.awaitingIdle = false
+      if (!state.idleTurn) state.idleFired = false
     }
     return next(e)
   })
@@ -2631,12 +2717,20 @@ export const register: Register = (on, options) => {
         if (state.exitAfter) compactThenExit($)
       }
     }
-    if (!e.isAborted && !state.exitAfter) {
+    // A skipped idle check is not followed by a turn-end self-check.
+    const idleTurn = state.idleTurn
+    state.idleTurn = false
+    if (!e.isAborted && !state.exitAfter && !idleTurn) {
       try {
         await scheduleSelfCheck($, e.answer)
       } catch {
         // The self-check is best effort.
       }
+    }
+    try {
+      await scheduleIdleCheck($)
+    } catch {
+      // The idle check is best effort.
     }
     return next(e)
   })
@@ -2674,7 +2768,15 @@ export const register: Register = (on, options) => {
     const kind = e.origin?.kind
     const human = kind === 'composer' || kind === 'bridge'
     if (state.pending !== undefined && human) state.pending.nextValid = false
-    if (human) state.awaitingCheck = false
+    if (human) {
+      state.awaitingCheck = false
+      state.awaitingIdle = false
+    }
+    // A message starts a turn: the idle period is over. Slash commands start none.
+    if (e.command === undefined) {
+      state.idleTimer?.cancel()
+      state.idleTimer = undefined
+    }
     // Typing a message instead of waiting for the exit means staying.
     if (human && e.command === undefined && state.exitAfter) {
       state.exitAfter = false
@@ -2758,9 +2860,9 @@ export const register: Register = (on, options) => {
       return result
     }
     let ev = e
-    // The engine's idle compaction fires ~54 min after the last answer, just before the 1h cache TTL, as `auto`. Below the cold tier the context after compaction is still ~P, so it costs more than it saves. Threshold auto-compact sits far above the cold tier (capped by urgent), so it is never skipped.
-    if (e.agentId === undefined && e.trigger === 'auto' && state.cfg.idleColdGate) {
-      const skipped = await belowColdTier($)
+    // The engine's idle compaction fires ~54 min after the last answer, just before the 1h cache TTL, as `auto`. Below the cold tier the context after compaction is still ~P, so it costs more than it saves; with idleCompact the idle check decides instead. Threshold auto-compact sits above both bounds, so it is never skipped.
+    if (e.agentId === undefined && e.trigger === 'auto' && (state.cfg.idleCompact || state.cfg.idleColdGate)) {
+      const skipped = await engineIdleSkip($)
       if (skipped !== undefined) {
         await logLine($, { result: 'external', trigger: e.trigger, injected: false, skipped: true, pct: skipped.pct })
         return { skip: skipped.reason }
