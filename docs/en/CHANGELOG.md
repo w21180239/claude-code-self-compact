@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0 - 2026-12-12
+
+- Added: an idle compaction check run by the plugin. In Orca structured chats the engine's idle compaction never fired (7 idle gaps over an hour in one chat, 0 `auto` compactions), so the idle gate of 0.12.0 never had anything to gate. Each main turn end now arms a timer of `idleCompactAfterMin` minutes (default 50, before the 1-hour cache TTL). A new turn, a typed message or a plugin-submitted message cancels it. On expiry, with no turn running, nothing pending or compacting, the context at or above the cold tier and no main-loop agent running, the plugin submits one idle-check prompt (English and Chinese) that asks for `compact_now` with `cold_next: true` or `skip: <reason>`. Idle relaxes criterion 1: a question waiting for the user's reply does not by itself keep the block open when the answer needs no large raw text; the question goes in `pending`. At most one check per idle period; a skip is final until the next real turn. Log row `idle-check` with `pct` and `idleMin`; the answer is logged as `self-check:compacted` or `self-check:declined`.
+- Added: options `idleCompact` (default true) and `idleCompactAfterMin` (default 50, minimum 1).
+- Changed: with `idleCompact` on, a main-session `auto` compaction below the urgent tier (at most 50k under the limit) is skipped, so the engine and the plugin do not both run an idle compaction; threshold auto-compact still runs. With `idleCompact` off, `idleColdGate` behaves as in 0.12.0 (skip below the cold tier). One function holds both bounds.
+
 ## 0.14.0 - 2026-12-11
 
 - Changed: defaults recalibrated on 14 days of transcripts (422 main sessions, 208 `compact_now` calls). `compactCostK` 105 -> 170: the first request after a compaction writes a median 77k to cache at 2x instead of reading it, plus a summary of about 5k output tokens. `floorCalls` 20 -> 40, `nodeCalls` 10 -> 20, `workCalls` 8 -> 15: after a plugin compaction the session ran a median 127 more main calls (p25 70), so payback over more calls is the realistic horizon. At the measured median P = 89k the tiers move from cold 118k / floor 149k / node 216k / work 252k to cold 119k / floor 135k / node 183k / work 217k; urgent stays 350k. Before, 8,694 main calls (23% of all cache reads) ran at 204k or more, and the median compaction was queued at 219k.

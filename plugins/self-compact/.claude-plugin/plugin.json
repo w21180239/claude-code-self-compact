@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Claude Code plugin that lets Claude compact its own context at task milestones: agent-initiated /compact with self-written handoff instructions, gated by context size, then auto-continue. Smarter auto-compact for long sessions. English and Chinese UI.",
   "author": { "name": "w21180239" },
   "license": "MIT",
@@ -107,8 +107,20 @@
     "idleColdGate": {
       "type": "boolean",
       "title": "Skip idle compaction below the cold tier",
-      "description": "Skip the engine's idle compaction (about 54 minutes after the last answer) while the context is below the cold tier, where compacting costs more than it saves. Threshold auto-compact, /compact and subagents are never skipped",
+      "description": "Skip the engine's idle compaction (about 54 minutes after the last answer) while the context is below the cold tier, where compacting costs more than it saves. Threshold auto-compact, /compact and subagents are never skipped. Superseded by Idle compaction check when that is on",
       "default": true
+    },
+    "idleCompact": {
+      "type": "boolean",
+      "title": "Idle compaction check",
+      "description": "After the session has been idle for the time below, with the context above the cold tier, ask Claude whether to compact before the 1-hour cache expires. Replaces the engine's idle compaction: its main-session auto compactions below the urgent tier are skipped. Threshold auto-compact still runs",
+      "default": true
+    },
+    "idleCompactAfterMin": {
+      "type": "number",
+      "title": "Idle check after (minutes)",
+      "description": "Idle time before the idle check; keep it under 60 so it lands before the prompt cache expires, with room for one model turn and the compaction. Minimum 1",
+      "default": 50
     }
   }
 }

@@ -121,7 +121,9 @@ claude plugin install self-compact@claude-code-self-compact
 
 **插件未发起的压缩。** 空闲或自动触发的压缩（以及不带文字的 `/compact`）背后没有交接单，插件会补一份兜底指令：通用前言、你的语言约定、热 skill 行、你最初的需求，以及本会话上一份交接单（若有）的常驻规则和待处理项。你在 `/compact` 后手敲的文字不会被替换。日志里每次记一行 `external`，带 `trigger` 和 `injected`。
 
-**冷启动档以下的空闲压缩。** 引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。上下文低于冷启动档时，这次压缩得不偿失：压缩后上下文仍约为 P，下一次请求照样要付重写的钱。`idleColdGate` 开启（默认）时，主会话的 `auto` 压缩在上下文低于冷启动档时被插件跳过，并记一行 `external`，带 `skipped: true` 和 `pct`。阈值触发的 auto-compact 远高于冷启动档（冷启动档以紧急档为上限，最多为上限的 80%），因此不会被跳过；`/compact`、`precompute`、插件和 subagent 的压缩同样放行，读不到上下文大小时也不跳过。建议把 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 设在冷启动档附近（例如 P = 103k、F = 170k 时设 135000），引擎在此以下就不会尝试；插件的门槛继续跟踪学到的 P。
+**空闲压缩。** 引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。在 Orca 结构化聊天里，一周的 transcript 中它一次都没触发过（所有 `compact_boundary` 都是手动的），所以 `idleCompact` 开启（默认）时由插件自己走空闲这条路。主会话每个回合结束都会开一个 `idleCompactAfterMin` 分钟的计时器（默认 50：在 TTL 之前，给模型一轮和压缩留出时间）；新回合、你输入的消息或插件提交的消息都会取消它。到点时，如果没有回合在跑、没有排队的压缩，上下文不低于冷启动档，且主循环派出的 agent 都不在运行（读不到列表按没有处理，由模型自己判断），插件提交一条空闲自检 prompt：会话已空闲约 N 分钟，缓存快过期，下一次请求大概率冷启动。Claude 仍按三条判断，空闲时有一处例外：向用户提出的未答问题本身不让当前块算未收尾，答案用不到上下文里的大段原文就压，并把问题写进 `pending`。它调用 `compact_now` 并填 `cold_next: true`，或回复 `skip: <一句理由>`。每个空闲期最多自检一次：skip 之后不再提交，直到新回合开始。日志记 `idle-check`（带 `pct` 和 `idleMin`），下一个回合再记 `self-check:compacted` 或 `self-check:declined`。为了只留一条空闲路径，插件同时跳过紧急档以下的主会话 `auto` 压缩（至多比上限低 50k，那里是引擎自己的阈值），并记一行 `external`，带 `skipped: true` 和 `pct`；阈值触发的 auto-compact、`/compact`、`precompute`、插件和 subagent 的压缩放行，读不到上下文大小时也不跳过。`idleCompact=false` 恢复引擎自己的空闲压缩。
+
+**冷启动档以下的空闲压缩。** `idleCompact` 关闭时，`idleColdGate` 是唯一的空闲设置。引擎的空闲压缩在最后一次回答约 54 分钟后触发，正好在 1 小时缓存 TTL 之前，trigger 为 `auto`。上下文低于冷启动档时，这次压缩得不偿失：压缩后上下文仍约为 P，下一次请求照样要付重写的钱。`idleColdGate` 开启（默认）时，主会话的 `auto` 压缩在上下文低于冷启动档时被插件跳过，并记一行 `external`，带 `skipped: true` 和 `pct`。阈值触发的 auto-compact 远高于冷启动档（冷启动档以紧急档为上限，最多为上限的 80%），因此不会被跳过；`/compact`、`precompute`、插件和 subagent 的压缩同样放行，读不到上下文大小时也不跳过。建议把 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` 设在冷启动档附近（例如 P = 103k、F = 170k 时设 135000），引擎在此以下就不会尝试；插件的门槛继续跟踪学到的 P。
 
 `language` 携带你按渠道区分的语言约定：`chat`（你设定的对话语言）和 `outputs`（每个渠道一条，用你的原话，如“代码/commit/PR：英文”）。schema 里它是必填项，但缺失永远不会阻止压缩。逐个字段取值：本次调用给的优先，其次是本会话上一次压缩继承下来的，最后（仅 `chat`）用你最近 5 条真实消息检测出的语言（CJK 字符占非空白字符 30% 以上记为中文，否则英文；插件自己发的提示不计入）。合并后的约定写在 `handoff-<n>.md` 最前面的“语言约定”小节；压缩指令要求 summarizer 用对话语言写摘要，并把每条规则原样抄进摘要的第一节；续接消息的第一行就是约定行（`对话：中文｜代码/commit/PR：英文｜…`）。压缩后的前 3 条真实用户提示和前 3 条文本工具结果，插件还会把这一行附在上下文里；插件自己提交的提示和斜杠命令不计数。约定在多次压缩之间保留，随会话结束清除。
 
@@ -141,7 +143,7 @@ claude plugin install self-compact@claude-code-self-compact
 | 89k | 217k | 183k | 135k | 119k |
 | 120k | 250k | 216k | 167k | 151k |
 
-**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 20 次 cache read。此时回本点是 `C(floorCalls + 20)`：P = 103k、F = 170k 时，下限 `C(40)` 为 149k，冷启动档 `C(60)` 为 134k。只有带 `cold_next: true` 的 `compact_now` 调用和下面的空闲压缩门使用它。
+**冷启动档。** 下一次请求必然缓存已冷（1 小时 TTL 已过）时，不压缩意味着整个上下文要按 2 倍 cache write 价重写一次，相当于 20 次 cache read。此时回本点是 `C(floorCalls + 20)`：P = 103k、F = 170k 时，下限 `C(40)` 为 149k，冷启动档 `C(60)` 为 134k。只有带 `cold_next: true` 的 `compact_now` 调用、空闲自检和下面的空闲压缩门使用它。
 
 P 的来源：每次压缩后的第一个主轮请求是压后大小的真实测量，按项目和全局各存一份指数加权平均（alpha 0.3），保存在 `~/.claude/self-compact/profile.json`。与均值相差超过 50% 的样本视为离群点，影响更小（alpha 0.1）；同方向连续 3 个离群点则把均值重置为它们的平均。累计 3 个样本后才被信任。在此之前 P 按顺序回退：本会话样本、项目估计、全局估计、会话基线 + 25k（基线未知时取 65k，即 P = 90k）。`log.jsonl` 的 `afterPct` 是压缩上报的大小，也就是摘要；`pSample` 才是压后第一个真实请求测得的大小。
 
@@ -168,7 +170,9 @@ P 的来源：每次压缩后的第一个主轮请求是压后大小的真实测
 | `autoNodes` | true | 自主触发：节点类工具调用（push、merge、PR、测试通过、消息已发、spec/plan 落盘、待办全完成）后附一行标记，回合末自检，门槛已开时每个人工 prompt 带新工作块提示。false 同时关闭这三项 |
 | `turnEndCheck` | true | 仅回合末自检（依赖 `autoNodes`）：出现节点、回合做了实活或长时间未压缩后，多开一个回合问 Claude 是否压缩 |
 | `exitCompact` | true | `/exit` 时压缩：已过回本线时，Claude 先写交接单并压缩，再退出会话，之后 resume 从小上下文开始。关窗口或 Ctrl+C 照常退出 |
-| `idleColdGate` | true | 上下文低于冷启动档时，跳过引擎的空闲压缩（trigger 为 `auto`，最后一次回答约 54 分钟后），此时压缩得不偿失。其他 trigger 和 subagent 不会被跳过 |
+| `idleColdGate` | true | 上下文低于冷启动档时，跳过引擎的空闲压缩（trigger 为 `auto`，最后一次回答约 54 分钟后），此时压缩得不偿失。其他 trigger 和 subagent 不会被跳过。`idleCompact` 开启时由它接管 |
+| `idleCompact` | true | 空闲自检：`idleCompactAfterMin` 分钟没有新回合、上下文不低于冷启动档时，在 1 小时缓存过期前问 Claude 是否压缩。接管引擎的空闲压缩：主会话低于紧急档的 `auto` 压缩被跳过 |
+| `idleCompactAfterMin` | 50 | 空闲多少分钟后做空闲自检。要小于 60，给模型一轮和压缩留出时间。最小 1 |
 | `enabled` | true | false 时工具仍注册，但所有调用被拒绝，也不提醒 |
 
 旧键 `minSavingK`、`nudgeStartPct`、`urgentPct` 仍可传入，但会被忽略；会话开始时插件写一行日志提示。请从设置中删除。
@@ -182,7 +186,7 @@ P 的来源：每次压缩后的第一个主轮请求是压后大小的真实测
 - `<session-id>/handoff-<n>.md`：渲染后的交接单，加上你最初的需求和最近 5 条真实消息。
 - `<session-id>/intent.md`：你在本会话的第一条消息，上限 1,500 字符。
 - `profile.json`：学到的压后大小 P，以及按 skill 记录的 `skills: { <name>: { compactions, refMisses } }`；P 按项目（以 cwd 绝对路径为键）和全局各一份，附样本数；以及 `exits: { n, resumed, recent }`，退出压缩的次数、其中会话回来过的次数，以及仍在等 resume 的最近 50 个会话 id（用同一个会话 id 执行 `--resume` 即计入）；以及 `models: { <模型 id>: { window, limit } }`，每个模型上次见到的窗口和压缩上限，用来给会话的第一份工具描述定基准。
-- `log.jsonl`：每次请求一行 JSON，字段有 `ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`；被空闲门跳过时另带 `skipped` 和 `pct`）、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`、`langSource`（对话语言的来源：`tool`、`inherited`、`detected` 或 `none`；在 `queued` 和 `done` 上）、`expected`、`got` 和 `nth`（在 `lang-drift` 上：对话语言类别、压缩后前 3 条助手回复之一的类别，以及是第几条）、`beforePct`、`afterPct`、`durationMs`、`pSample`（压后实测大小）、`p`（当时采用的 P）。`done` 和 `preempted` 行可带 `skills`（`{ hot, done, inlinedK, listed }`：热和已完成的 skill 名、内联的千 token 数、只列路径的参考文件数）；`skill-ref-miss` 和 `skill-ref-reread` 带 `skill` 和 `path`。
+- `log.jsonl`：每次请求一行 JSON，字段有 `ts`、`session`、`node`、`pct`（请求时占比）、`result`（`queued`、`denied:<原因>`、`done`、`preempted`、`aborted`、`stale`、`failed`、`error`、`p-sample`、`deprecated`、`tool-describe`（仅 P 变化时记）、`external`（插件未发起的压缩，带 `trigger` 和 `injected`；被空闲门跳过时另带 `skipped` 和 `pct`）、`idle-check`（带 `pct` 和 `idleMin`）、`self-check:compacted`、`self-check:declined`、`lang-drift`、`skill-ref-miss`、`skill-ref-reread`）、可选的 `reason`、`langSource`（对话语言的来源：`tool`、`inherited`、`detected` 或 `none`；在 `queued` 和 `done` 上）、`expected`、`got` 和 `nth`（在 `lang-drift` 上：对话语言类别、压缩后前 3 条助手回复之一的类别，以及是第几条）、`beforePct`、`afterPct`、`durationMs`、`pSample`（压后实测大小）、`p`（当时采用的 P）。`done` 和 `preempted` 行可带 `skills`（`{ hot, done, inlinedK, listed }`：热和已完成的 skill 名、内联的千 token 数、只列路径的参考文件数）；`skill-ref-miss` 和 `skill-ref-reread` 带 `skill` 和 `path`。
 
 数据不会离开你的机器。插件不发起网络请求，也没有依赖。压缩本身用的是 Claude Code 自带的 `$.session.compact`，所以摘要由你这次会话所用的同一个模型和账号生成。交接文件里是你在对话中的原话，想删随时可以删这个目录。
 

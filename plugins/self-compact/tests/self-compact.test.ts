@@ -717,7 +717,7 @@ test('buildFallbackInstructions: stays within INSTRUCTIONS_CAP, the request goes
 
 const COMPACT_MSGS = [{ role: 'user', text: 'x', toolUses: [] }]
 
-test('session.compact: an idle or auto compaction with no instructions gets the fallback', { options: { language: 'zh', idleColdGate: false } }, async ($, on) => {
+test('session.compact: an idle or auto compaction with no instructions gets the fallback', { options: { language: 'zh', idleCompact: false, idleColdGate: false } }, async ($, on) => {
   const w = engine(on, { window: 1_000_000 })
   await start($)
   await modelStep($, w, 65_000)
@@ -737,7 +737,7 @@ test('session.compact: an idle or auto compaction with no instructions gets the 
   ])
 })
 
-testZh('session.compact: the fallback carries the request and the previous handoff of this session', async ($, on) => {
+test('session.compact: the fallback carries the request and the previous handoff of this session', { options: { language: 'zh', idleCompact: false } }, async ($, on) => {
   const w = await queued($, on)
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
@@ -778,7 +778,7 @@ test('session.compact: with no data root the fallback still runs, without the re
 const externalRows = (w: ReturnType<typeof engine>) =>
   w.log().filter(l => l.result === 'external') as unknown as { trigger: string; injected: boolean; skipped?: boolean; pct?: number }[]
 
-test('session.compact: an idle auto compaction below the cold tier is skipped and logged', async ($, on) => {
+test('session.compact: an idle auto compaction below the cold tier is skipped and logged', { options: { idleCompact: false } }, async ($, on) => {
   const w = engine(on, { tokens: 100_000, window: 1_000_000 })
   await start($)
   const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
@@ -787,7 +787,7 @@ test('session.compact: an idle auto compaction below the cold tier is skipped an
   expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped, l.pct])).toEqual([['auto', false, true, 10]])
 })
 
-test('session.compact: an auto compaction at or above the cold tier runs with the fallback', async ($, on) => {
+test('session.compact: an auto compaction at or above the cold tier runs with the fallback', { options: { idleCompact: false } }, async ($, on) => {
   const w = engine(on, { tokens: 130_000, window: 1_000_000 })
   await start($)
   const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
@@ -825,7 +825,7 @@ test('session.compact: an auto compaction is not skipped when usage throws', asy
   expect(w.compactCalls.length).toBe(1)
 })
 
-test('session.compact: idleColdGate=false lets a cold-tier idle compaction run', { options: { idleColdGate: false } }, async ($, on) => {
+test('session.compact: idleColdGate=false lets a cold-tier idle compaction run', { options: { idleCompact: false, idleColdGate: false } }, async ($, on) => {
   const w = engine(on, { tokens: 100_000, window: 1_000_000 })
   await start($)
   const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
@@ -839,6 +839,309 @@ test('configFrom: idleColdGate defaults on, "false" and "0" turn it off', () => 
   expect(configFrom({ idleColdGate: false }).idleColdGate).toBe(false)
   expect(configFrom({ idleColdGate: 'false' }).idleColdGate).toBe(false)
   expect(configFrom({ idleColdGate: '0' }).idleColdGate).toBe(false)
+})
+
+// ---- idle compaction check ----
+// P = 90k on a 1M window: cold tier 120k, urgent 350k. The default usage (200k) is above the cold tier.
+
+const IDLE_MS = 50 * 60_000
+const IDLE_OPTS = { turnEndCheck: false }
+const idleTest = (name: string, body: TestBody, options: Record<string, unknown> = {}) =>
+  test(name, { options: { ...IDLE_OPTS, ...options } }, body)
+const idleRows = (w: ReturnType<typeof engine>) => w.log().filter(l => l.result === 'idle-check') as unknown as { pct: number; idleMin: number }[]
+
+/** A finished main turn: the idle timer is armed. */
+async function idleArmed($: Dollar, on: On, usage?: { tokens?: number; window?: number }) {
+  const w = engine(on, usage)
+  await start($)
+  await turnStart($, 't1')
+  await turnComplete($, 't1')
+  return w
+}
+
+idleTest('idle check: submitted when the idle timer expires, with pct and idleMin logged', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(IDLE_MS - 1)
+  expect(w.submits).toEqual([])
+  await w.clock.advance(1)
+  expect(w.submits.length).toBe(1)
+  const t = w.submits[0].text
+  expect(t).toContain('[self-compact idle check]')
+  expect(t).toContain('idle for about 50 minutes')
+  expect(t).toContain('context 20%')
+  expect(t).toContain('cold_next=true')
+  expect(t).toContain('skip: <one-line reason>')
+  for (const n of ['(1)', '(2)', '(3)']) expect(t).toContain(n)
+  expect(idleRows(w)).toMatchObject([{ pct: 20, idleMin: 50 }])
+})
+
+idleTest('idle check: reads in Chinese under language zh', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(IDLE_MS)
+  const t = w.submits[0].text
+  expect(t).toContain('[self-compact 空闲自检]')
+  expect(t).toContain('空闲约 50 分钟')
+  expect(t).toContain('cold_next=true')
+  expect(t).toContain('skip: <一句理由>')
+  expect(t).toContain('等用户回复本身不算块没收尾')
+  for (const n of ['（1）', '（2）', '（3）']) expect(t).toContain(n)
+}, { language: 'zh' })
+
+idleTest('idle check: idleCompactAfterMin sets the delay', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(10 * 60_000 - 1)
+  expect(w.submits).toEqual([])
+  await w.clock.advance(1)
+  expect(w.submits.length).toBe(1)
+  expect(idleRows(w)[0].idleMin).toBe(10)
+}, { idleCompactAfterMin: 10 })
+
+idleTest('idle check: a new turn cancels it and the next turn end re-arms it', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(IDLE_MS - 60_000)
+  await turnStart($, 't2')
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits).toEqual([])
+  await turnComplete($, 't2')
+  await w.clock.advance(IDLE_MS - 1)
+  expect(w.submits).toEqual([])
+  await w.clock.advance(1)
+  expect(w.submits.length).toBe(1)
+})
+
+idleTest('idle check: a slash command does not cancel it', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(60_000)
+  await $.prompt.submit({ text: '/context', command: 'context', origin: { kind: 'composer' }, wait: false } as never)
+  await w.clock.advance(IDLE_MS - 60_000)
+  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(1)
+})
+
+idleTest('idle check: a typed message cancels it', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(60_000)
+  await userPrompt($, 'hello')
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
+})
+
+idleTest('idle check: a plugin-submitted message cancels it', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(60_000)
+  await $.prompt.submit({ text: 'continue', origin: { kind: 'plugin', name: 'self-compact' }, wait: false } as never)
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
+})
+
+idleTest('idle check: not submitted below the cold tier', async ($, on) => {
+  const w = await idleArmed($, on, { tokens: 119_000, window: 1_000_000 })
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+  expect(idleRows(w)).toEqual([])
+})
+
+idleTest('idle check: submitted at the cold tier', async ($, on) => {
+  const w = await idleArmed($, on, { tokens: 121_000, window: 1_000_000 })
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits.length).toBe(1)
+})
+
+idleTest('idle check: not submitted when usage cannot be read', async ($, on) => {
+  const w = await idleArmed($, on, { window: 1_000_000 })
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+})
+
+idleTest('idle check: not submitted when usage throws', async ($, on) => {
+  const w = await idleArmed($, on)
+  w.fail.usage = true
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+})
+
+idleTest('idle check: not submitted while a compaction is pending or running', async ($, on) => {
+  const w = engine(on)
+  w.wait.compactMs = 2 * IDLE_MS
+  await start($)
+  await turnStart($, 't1')
+  await call($, HANDOFF)
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  expect(w.statuses).toContain('compacting…')
+  await w.clock.advance(IDLE_MS)
+  expect(idleRows(w)).toEqual([])
+  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
+})
+
+idleTest('idle check: not submitted while a main-loop agent runs; a child agent, a finished one or a failing list do not stop it', async ($, on) => {
+  const w = await idleArmed($, on)
+  w.agents.push({ id: 'a1', status: 'running' })
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits).toEqual([])
+  w.agents[0] = { id: 'a2', status: 'running', parentId: 'a1' }
+  w.agents.push({ id: 'a3', status: 'completed' })
+  await turnStart($, 't2')
+  await turnComplete($, 't2')
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits.length).toBe(1)
+})
+
+idleTest('idle check: at most one per idle period; a skip is final until the next real turn', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits.length).toBe(1)
+  // The model answers the idle prompt with a skip.
+  await turnStart($, 'i1')
+  await turnComplete($, 'i1', false, 'skip: waiting for the user to reply')
+  await w.clock.advance(3 * IDLE_MS)
+  expect(w.submits.length).toBe(1)
+  expect(idleRows(w).length).toBe(1)
+  const declined = w.log().find(l => l.result === 'self-check:declined')
+  expect(declined?.reason).toBe('waiting for the user to reply')
+  // A real turn opens the next idle period.
+  await turnStart($, 't2')
+  await turnComplete($, 't2')
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits.length).toBe(2)
+  expect(idleRows(w).length).toBe(2)
+})
+
+idleTest('idle check: compact_now with cold_next=true on the idle turn queues and compacts', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(IDLE_MS)
+  await turnStart($, 'i1')
+  const r = await call($, { ...HANDOFF, cold_next: true })
+  expect(r.deny).toBeUndefined()
+  await turnComplete($, 'i1')
+  await w.clock.advance(1_500)
+  expect(w.compactCalls.length).toBe(1)
+  const results = w.log().map(l => l.result)
+  expect(results).toContain('idle-check')
+  expect(results).toContain('queued')
+  expect(results).toContain('self-check:compacted')
+  // The continuation is a new real turn: the idle period is open again.
+  expect(w.submits.some(s => s.text.includes('实现 Task 1'))).toBe(true)
+})
+
+idleTest('idle check: idleCompact=false never submits', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(3 * IDLE_MS)
+  expect(w.submits).toEqual([])
+}, { idleCompact: false })
+
+idleTest('idle check: enabled=false and DISABLE_COMPACT=1 never submit', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+}, { enabled: false })
+
+test('idle check: DISABLE_COMPACT=1 never submits', { options: IDLE_OPTS }, async ($, on) => {
+  const w = engine(on, undefined, { DISABLE_COMPACT: '1' })
+  await start($)
+  await turnStart($, 't1')
+  await turnComplete($, 't1')
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+})
+
+idleTest('idle check: a non-interactive session that is not an Orca chat never submits', async ($, on) => {
+  const w = engine(on)
+  await start($, false)
+  await turnStart($, 't1')
+  await turnComplete($, 't1')
+  await w.clock.advance(2 * IDLE_MS)
+  expect(w.submits).toEqual([])
+})
+
+idleTest('idle check: an Orca structured chat submits', async ($, on) => {
+  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'a1' })
+  await start($, false)
+  await turnStart($, 't1')
+  await turnComplete($, 't1')
+  await w.clock.advance(IDLE_MS)
+  expect(w.submits.length).toBe(1)
+})
+
+idleTest('idle check: a subagent turn neither cancels nor arms it', async ($, on) => {
+  const w = await idleArmed($, on)
+  await w.clock.advance(60_000)
+  await $.turn.start({ text: 'x', turnId: 's1', agentId: 'sub1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 's1', reason: 'answer', agentId: 'sub1' } as never)
+  await w.clock.advance(IDLE_MS - 60_000)
+  expect(w.submits.length).toBe(1)
+})
+
+test('session.compact: with idleCompact, an engine auto compaction below the urgent tier is skipped and logged', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(typeof r.skip).toBe('string')
+  expect(r.skip).toContain('urgent tier')
+  expect(w.compactCalls.length).toBe(0)
+  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped, l.pct])).toEqual([['auto', false, true, 20]])
+})
+
+test('session.compact: with idleCompact, a threshold auto-compact at or above the urgent tier runs', async ($, on) => {
+  const w = engine(on, { tokens: 350_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped])).toEqual([['auto', true, undefined]])
+})
+
+test('session.compact: with idleCompact, a small compaction window keeps the bound 50k under the limit', async ($, on) => {
+  // Limit 200k: urgent is 160k, the engine's threshold sits near 167k; the bound is min(160k, 150k).
+  const w = engine(on, { tokens: 155_000, window: 1_000_000 })
+  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 200_000 }
+  await start($)
+  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(w.compactCalls.length).toBe(1)
+})
+
+test('session.compact: with idleCompact, manual, precompute, plugin and subagent compactions are not skipped', async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  await start($)
+  for (const extra of [{ trigger: 'manual' }, { trigger: 'plugin' }, { trigger: 'precompute' }, { trigger: 'auto', agentId: 'sub1' }]) {
+    const r = await $.session.compact({ ...extra, messages: COMPACT_MSGS } as never)
+    expect(r.skip).toBeUndefined()
+  }
+  expect(w.compactCalls.length).toBe(4)
+})
+
+test('session.compact: with idleCompact, an engine auto compaction with unreadable usage is not skipped', async ($, on) => {
+  const w = engine(on, { window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+})
+
+test('session.compact: idleCompact=false and idleColdGate=false leave every auto compaction alone', { options: { idleCompact: false, idleColdGate: false } }, async ($, on) => {
+  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(r.skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(1)
+})
+
+test('session.compact: idleCompact takes over from idleColdGate=false', { options: { idleColdGate: false } }, async ($, on) => {
+  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
+  await start($)
+  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
+  expect(typeof r.skip).toBe('string')
+  expect(w.compactCalls.length).toBe(0)
+})
+
+test('configFrom: idleCompact defaults on, idleCompactAfterMin defaults to 50 and has a floor of 1', () => {
+  expect(configFrom(undefined).idleCompact).toBe(true)
+  expect(configFrom({ idleCompact: false }).idleCompact).toBe(false)
+  expect(configFrom({ idleCompact: 'false' }).idleCompact).toBe(false)
+  expect(configFrom({ idleCompact: '0' }).idleCompact).toBe(false)
+  expect(configFrom(undefined).idleCompactAfterMin).toBe(50)
+  expect(configFrom({ idleCompactAfterMin: 30 }).idleCompactAfterMin).toBe(30)
+  expect(configFrom({ idleCompactAfterMin: 0 }).idleCompactAfterMin).toBe(1)
+  expect(configFrom({ idleCompactAfterMin: 'x' }).idleCompactAfterMin).toBe(50)
 })
 
 testZh('tool: a compaction without a reported size leaves no stale reading', async ($, on) => {
@@ -3505,7 +3808,7 @@ test('skills: refInlineK=0 lists every ref, skillBudgetK caps the total', { opti
   expect(w.submits[0].text).not.toContain('SMALL_REF_BODY')
 })
 
-test('skills learning: an auto or manual compaction counts too, and every ref is a miss then', async ($, on) => {
+test('skills learning: an auto or manual compaction counts too, and every ref is a miss then', { options: { idleCompact: false } }, async ($, on) => {
   const w = engine(on)
   w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
   w.files.set(`${SKS}/voice/references/small.md`, 'SMALL_REF_BODY')
