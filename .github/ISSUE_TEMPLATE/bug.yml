@@ -1,5 +1,5 @@
 name: Bug report
-description: compact_now denied when it should not be, a compaction that did not run, a lost handoff item, or a bad nudge
+description: compact_now denied when it should not be, a compaction that did not run, a lost handoff item, or one at a bad moment
 labels: [bug]
 body:
   - type: input

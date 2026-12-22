@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.0 - 2026-12-22
+
+- Changed: the plugin decides when to compact. A session at or above the quiet line (P + 70k) after a turn is compacted after 3 quiet minutes, with no prompt before or after. Open questions, unsent drafts and running background jobs are copied verbatim into the summary. Log rows `silent` and `silent:failed`. In a simulated replay of 14 days this design cost the same as 0.15.0 ($2,460 against $2,457) and took requests above 200k from 12% to about 6%.
+- Changed: during a turn, one line from the steer line (P + 130k) on, repeated every 5%, asks Claude to call `compact_now`. `compact_now` is denied below P + 35k.
+- Changed: a compaction Claude Code starts is never skipped. It only gets the plugin's instructions, which now also carry the last answer and the last 5 user messages.
+- Changed: the tool description is short and static. `compact_now` is no longer denied after `AskUserQuestion`. `enabled=false` turns every plugin behaviour off, added instructions included.
+- Added: options `quietGainK`, `steerGainK`, `quietAfterMin`, `silentCompact`.
+- Removed: the idle check and the compaction on `/exit`. Idle compaction is left to Claude Code (`idleCompaction`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, minimum 100000), which runs in the terminal, VS Code and the desktop app; elsewhere the quiet line is what compacts.
+- Removed: node detection and nudges, the turn-end self-check, the block-start hint, the payback tiers, `cold_next`, the skill working set (`keep_skills`, `drop_skills`), `lang-drift` logging and exit resume-rate learning.
+- Removed options, ignored and listed once in the log when still set: `floorPct`, `floorCalls`, `nodeCalls`, `workCalls`, `urgentK`, `compactCostK`, `nudgeStepPct`, `hotWindow`, `refInlineK`, `skillBudgetK`, `autoNodes`, `turnEndCheck`, `idleColdGate`, `idleCompact`, `idleCompactAfterMin`, `exitCompact`.
+- Fixed: a `precompute` compaction, which installs nothing, no longer feeds the learned P.
+- Fixed: messages in Orca structured chats count as the person's, so the language line and a changed `next` apply there too.
+
 ## 0.15.0 - 2026-12-12
 
 - Added: an idle compaction check run by the plugin. In Orca structured chats the engine's idle compaction never fired (7 idle gaps over an hour in one chat, 0 `auto` compactions), so the idle gate of 0.12.0 never had anything to gate. Each main turn end now arms a timer of `idleCompactAfterMin` minutes (default 50, before the 1-hour cache TTL). A new turn, a typed message or a plugin-submitted message cancels it. On expiry, with no turn running, nothing pending or compacting, the context at or above the cold tier and no main-loop agent running, the plugin submits one idle-check prompt (English and Chinese) that asks for `compact_now` with `cold_next: true` or `skip: <reason>`. Idle relaxes criterion 1: a question waiting for the user's reply does not by itself keep the block open when the answer needs no large raw text; the question goes in `pending`. At most one check per idle period; a skip is final until the next real turn. Log row `idle-check` with `pct` and `idleMin`; the answer is logged as `self-check:compacted` or `self-check:declined`.

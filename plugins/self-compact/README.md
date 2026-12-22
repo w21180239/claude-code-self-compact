@@ -1,8 +1,6 @@
 # self-compact
 
-**A Claude Code plugin that lets Claude compact its own context at task milestones: agent-initiated `/compact` with self-written handoff instructions, gated by context size, then auto-continue.** Smarter auto-compact for long sessions, with English and Chinese UI.
-
-Claude gets a `compact_now` tool. At a clean node (spec written, unit finished, work delegated) it passes a structured handoff: your standing orders in your own words, decisions with reasons, artifacts, pending work and the first step after compaction. The plugin enforces a context-size floor, compacts after the turn ends with that handoff as the instructions, then sends a continuation prompt so work resumes without you typing anything.
+**Compacts long Claude Code sessions silently at quiet moments, and gives Claude a `compact_now` tool with a self-written handoff for the middle of a long task.** English and Chinese UI.
 
 ## Install
 
@@ -11,39 +9,43 @@ Claude gets a `compact_now` tool. At a clean node (spec written, unit finished, 
 /plugin install self-compact@claude-code-self-compact
 ```
 
-Needs Claude Code 2.1.287 or later. Tuned on 1M-token windows; every threshold derives from the learned post-compact size P and is capped at 80% of the auto-compact limit, so on a small window auto-compact still owns the late stage.
+Needs Claude Code 2.1.287 or later.
+
+## When it compacts
+
+P is the learned post-compact size.
+
+| Line | Default | What happens |
+| --- | --- | --- |
+| floor | P + 35k (fixed) | below it `compact_now` is denied |
+| quiet | P + 70k | after `quietAfterMin` quiet minutes at a turn end: silent compaction |
+| steer | P + 130k | during a turn: one line asks Claude to call `compact_now` at the next safe step; again after each further 5% |
+| engine auto-compact | `autoCompactWindow` | backstop, with the plugin's instructions |
+
+Idle compaction is left to Claude Code (`idleCompaction`): after about an hour without activity it compacts a context above `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (minimum 100000). It runs in the terminal, VS Code and the desktop app. Elsewhere, for example in Orca structured chats, the quiet line is what compacts.
+
+A silent compaction sends no prompt. `compact_now` resumes the work by itself.
 
 ## Configuration
 
-Set through the plugin settings (`userConfig`), for example `claude plugin configure self-compact`.
-
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `language` | en | `en` or `zh`: language of the tool description, denials, toasts, nudges and continuation prompt; any other value falls back to `en` |
-| `floorPct` | 0 | extra floor as a percent of the window; the floor is the larger of this and the `floorCalls` size |
-| `floorCalls` | 20 | floor = the context where compacting pays back within this many later calls (see the cost model in the repository README); at least 2 |
-| `nodeCalls` | 10 | node tier: any clean node is allowed from the size that pays back within this many calls |
-| `workCalls` | 8 | work tier: the turn-end self-check treats a work block as a node from this payback size |
-| `urgentK` | 350 | urgent tier in thousand tokens, capped at 80% of the auto-compact limit (`autoCompactWindow`, else the model window); every other tier is clamped to it (minimum 50), then raised to at least P + 25k |
-| `compactCostK` | 105 | fixed cost of one compaction in thousand tokens (summary plus re-caching); minimum 1 |
-| `nudgeStepPct` | 5 | gap between nudges |
-| `hotWindow` | 20 | a skill used within this many main requests is hot at compaction (minimum 1) |
-| `refInlineK` | 2 | a skill reference of at most this many thousand tokens is inlined into the resume message; 0 lists every ref by path |
-| `skillBudgetK` | 6 | total thousand tokens of inlined skill references per compaction; 0 inlines nothing |
-| `releaseStopHooks` | false | true: a queued compaction ends a turn that another Stop hook (such as /goal) holds open. Only works on personal (non-managed) setups; the built-in guard skips user mods' Stop hooks elsewhere (see FAQ) |
-| `autoNodes` | true | Autonomous triggers: a one-line flag after node-like tool calls (push, merge, PR, tests green, message sent, spec/plan written, todos done), a turn-end self-check, and a hint on every human prompt once the gate is open. false turns all three off |
-| `turnEndCheck` | true | The turn-end self-check only (needs `autoNodes`): after a node, a turn that did real work, or a long uncompacted stretch, one extra turn asks Claude whether to compact |
-| `exitCompact` | true | Compact on `/exit`: past the break-even line, Claude writes a handoff and compacts, then the session exits, so a later resume starts small. Closing the window or Ctrl+C exits as usual |
-| `enabled` | true | false: the tool stays registered, every call is denied, no nudges |
+| `language` | en | `en` or `zh`: language of everything the plugin shows or tells Claude; any other value is `en` |
+| `enabled` | true | false: `compact_now` is denied and the plugin does nothing else |
+| `quietGainK` | 70 | quiet line, in thousand tokens above P (the learned size after a compaction) |
+| `steerGainK` | 130 | steer line, in thousand tokens above P |
+| `quietAfterMin` | 3 | minutes of quiet after a turn before a silent compaction at the quiet line; minimum 1 |
+| `silentCompact` | true | false: no silent compaction; `compact_now`, the steer line and the added instructions stay |
+| `releaseStopHooks` | false | true: a queued compaction ends a turn that another Stop hook (such as `/goal`) holds open; works only where user mods may hook Stop |
 
-`DISABLE_COMPACT=1` in the environment also denies every call.
+`DISABLE_COMPACT=1` in the environment also turns the plugin's compactions off.
 
 ## Data
 
-Everything lives under `~/.claude/self-compact/`: `<session-id>/handoff-<n>.md`, `<session-id>/intent.md` and `profile.json` (the learned post-compact size P, per project and globally) and `log.jsonl` (rotated to `log.1.jsonl` at about 2 MB). The plugin makes no network calls and has no dependencies.
+Everything lives under `~/.claude/self-compact/`. No network calls, no dependencies.
 
 ## More
 
-- Full README with tiers, cost model and troubleshooting: [README.md](../../README.md)
-- Design, races and gate math: [docs/en/DESIGN.md](../../docs/en/DESIGN.md)
+- [README](../../README.md)
+- [Design](../../docs/en/DESIGN.md)
 - Tests: `claude plugin test plugins/self-compact`
