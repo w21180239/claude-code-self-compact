@@ -1,7 +1,7 @@
 {
   "name": "self-compact",
-  "version": "0.16.0",
-  "description": "Compacts long Claude Code sessions silently at quiet moments, before the context gets expensive, and gives Claude a compact_now tool with a self-written handoff for the middle of a long task. English and Chinese UI.",
+  "version": "0.17.0",
+  "description": "Compacts long Claude Code sessions silently at quiet moments the model approves, before the context gets expensive, and gives Claude a compact_now tool with a self-written handoff for the middle of a long task. English and Chinese UI.",
   "author": { "name": "w21180239" },
   "license": "MIT",
   "repository": "https://github.com/w21180239/claude-code-self-compact",

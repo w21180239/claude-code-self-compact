@@ -15,7 +15,7 @@
 
 </div>
 
-self-compact keeps the context small without interrupting you. When a session goes quiet with a large context, the plugin compacts it: no question to the model, no continuation prompt, nothing to answer. In the middle of a long task it asks Claude to call `compact_now`; Claude writes the handoff, the plugin compacts after the turn and work resumes by itself.
+self-compact keeps the context small without interrupting you. When a session goes quiet with a large context, the plugin asks the model, out of sight, whether this is a good point, and compacts if it is: no continuation prompt, nothing for you to answer. In the middle of a long task it asks Claude to call `compact_now`; Claude writes the handoff, the plugin compacts after the turn and work resumes by itself.
 
 ## When it compacts
 
@@ -24,13 +24,13 @@ Everything is measured from P, the size your sessions have after a compaction, l
 | Line | Default | What happens |
 | --- | --- | --- |
 | floor | P + 35k (fixed) | below it `compact_now` is denied |
-| quiet | P + 70k | after `quietAfterMin` quiet minutes at a turn end: silent compaction |
+| quiet | P + 70k | after `quietAfterMin` quiet minutes at a turn end: the model judges the moment, then silent compaction or wait |
 | steer | P + 130k | during a turn: one line asks Claude to call `compact_now` at the next safe step; again after each further 5% |
 | engine auto-compact | `autoCompactWindow` | backstop, with the plugin's instructions |
 
 Quiet and steer are capped at 80% of the auto-compact limit, and no line is ever below P + 25k. With P = 90k on a 1M window: floor 125k, quiet 160k, steer 220k.
 
-**Silent compaction.** One timer, armed at a turn end at or above the quiet line; a new prompt, a new turn or another compaction cancels it. Running background jobs, open questions and unsent drafts do not block it: the summarizer is told to copy them verbatim, and it gets Claude's last answer, your last 5 messages, your original request, the last handoff's standing orders and pending items, and your language rules. Your next prompt carries one line pointing at the transcript for exact details. A failure is retried once per quiet period and only logged.
+**Silent compaction.** One timer, armed at a turn end at or above the quiet line; a new prompt, a new turn or another compaction cancels it. When it fires, the model judges the moment in a fork of the conversation that you never see: would the next step suffer from a summary? A live debugging loop, a half-applied change or values only held in context mean wait, and it is asked again once the context has grown by 10k. Without a verdict nothing is compacted. Running background jobs, open questions and unsent drafts are no reason to wait: the summarizer is told to copy them verbatim, and it gets the model's notes on what to keep, Claude's last answer, your last 5 messages, your original request, the last handoff's standing orders and pending items, and your language rules. Your next prompt carries one line pointing at the transcript for exact details. A failure is retried once per quiet period and only logged.
 
 **`compact_now`.** For the middle of a long task. The call queues; the plugin compacts after the turn and sends a continuation prompt. Below the floor it is denied, unless you asked for it and confirm in a dialog. Esc, a stale handoff (more than 3 further tool calls) or another compaction drops the request.
 
@@ -58,7 +58,9 @@ Simulated estimates: a replay of 14 days of transcripts (1,502 sessions, 38,549 
 | same thresholds, asking the model and continuing more eagerly | about $2,560 | not reported |
 | 0.16.0: compacts at quiet moments, no question, no continuation, idle left to Claude Code | $2,460 | about 6% |
 
-The cost is level with 0.15.0; the gain is fewer very large requests and no questions about compacting. Two measurements explain why asking costs more. Every continuation writes about 77k tokens to cache at once ($0.6), and in an idle session that cache goes cold unused. Across 254 self-checks and 140 node nudges the model compacted 103 times and declined 193 times, nearly always because it was waiting for the user, a background job was running, or little work was left: all cases where a silent compaction is safe.
+The cost is level with 0.15.0; the gain is fewer very large requests and no questions about compacting. Two measurements explain why asking costs more. Every continuation writes about 77k tokens to cache at once ($0.6), and in an idle session that cache goes cold unused. Across 254 self-checks and 140 node nudges the model compacted 103 times and declined 193 times, nearly always because it was waiting for the user, a background job was running, or little work was left: mostly cases where a silent compaction is safe.
+
+Since 0.17.0 the model judges each quiet moment before anything is compacted. The table does not include that: a judgement at 170k reads the context from cache (about $0.03) and writes a short answer. Of the 193 declines some were right, such as a debugging loop with a live hypothesis; 0.16.0 would have compacted those too.
 
 An idle timer in the plugin would save an estimated $18 more over the 14 days in Orca chats, less than 1%, which does not justify a second idle mechanism.
 
@@ -109,9 +111,9 @@ Everything lives under `~/.claude/self-compact/`:
 
 - `<session-id>/handoff-<n>.md` and `<session-id>/intent.md` (your first message, capped at 1,500 characters).
 - `profile.json`: P per project (keyed by the cwd path) and globally.
-- `log.jsonl` (rotated to `log.1.jsonl` at about 2 MB): one JSON line per event, with `result` one of `silent`, `silent:failed`, `queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `external`, `p-sample`, `deprecated`. A `silent` row carries `trigger` (`quiet`), `beforePct`, `afterPct`, `tokens` and `durationMs`.
+- `log.jsonl` (rotated to `log.1.jsonl` at about 2 MB): one JSON line per event, with `result` one of `judge:compact`, `judge:wait`, `judge:failed`, `silent`, `silent:failed`, `queued`, `denied:<why>`, `gate:confirmed`, `done`, `preempted`, `aborted`, `stale`, `failed`, `error`, `external`, `p-sample`, `deprecated`. A `silent` row carries `trigger` (`quiet`), `beforePct`, `afterPct`, `tokens` and `durationMs`.
 
-Nothing leaves your machine: no network calls, no dependencies. The summary is written by Claude Code's own compaction, with your session's model and account.
+Nothing leaves your machine: no network calls, no dependencies. The judgement and the summary are written by Claude Code itself, with your session's model and account.
 
 ## Limitations
 
@@ -125,7 +127,7 @@ Nothing leaves your machine: no network calls, no dependencies. The summary is w
 
 | | self-compact | Native auto-compact | `/compact` by hand | [fast-jev-compaction](https://github.com/tamaratran/fast-jev-compaction) | [planning-with-files](https://github.com/OthmanAdi/planning-with-files) | Handoff skills |
 | --- | --- | --- | --- | --- | --- | --- |
-| Who picks the moment | The plugin at quiet moments; Claude mid-task | Claude Code, near the window limit | You | Whatever triggers compaction | n/a (re-injects after compaction) | You or Claude, by convention |
+| Who picks the moment | Claude, asked at quiet moments and mid-task | Claude Code, near the window limit | You | Whatever triggers compaction | n/a (re-injects after compaction) | You or Claude, by convention |
 | Who writes the instructions | The plugin; Claude's structured handoff mid-task | None (default prompt) | You | None; replaces the summary | n/a | Claude, free-form file |
 | Continues by itself | Yes, after `compact_now` | Native behavior | No | Native behavior | Re-reads plan files | Usually a manual new session |
 | Needs an API key or network | No | No | No | Yes, an external scoring model | No | No |
@@ -140,7 +142,7 @@ How the others work, briefly. Native auto-compact summarizes when the window nea
 **Did it compact?** A toast shows `A% → B%`, and the log has the rest:
 
 ```bash
-jq -c 'select(.result | startswith("silent"))' ~/.claude/self-compact/log.jsonl
+jq -c 'select(.result | test("^(judge|silent)"))' ~/.claude/self-compact/log.jsonl
 ```
 
 **It compacts too early or too late.** Raise or lower `quietGainK` or `quietAfterMin`.
