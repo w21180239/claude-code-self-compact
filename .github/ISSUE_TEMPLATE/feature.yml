@@ -1,5 +1,5 @@
 name: Feature request
-description: A new gate rule, node check, handoff field or setting
+description: A new compaction rule, handoff field or setting
 labels: [enhancement]
 body:
   - type: textarea

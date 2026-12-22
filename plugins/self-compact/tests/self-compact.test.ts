@@ -2,161 +2,38 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import {
   DEFAULTS,
-  STRINGS,
-  callsToTokens,
-  learnP,
-  pickP,
-  parseProfile,
-  exitResumeRate,
-  saveProfile,
-  deprecatedKeys,
-  thresholds,
-  buildInstructions,
-  buildFallbackInstructions,
+  DEPRECATED_KEYS,
   INSTRUCTIONS_CAP,
-  continuationText,
-  configFrom,
-  gate,
-  nudgeLevel,
-  detectNode,
-  realUserMessages,
-  firstUserMessage,
   INTENT_CAP,
-  renderHandoff,
+  LAST_ANSWER_CAP,
+  STRINGS,
   TOOL_FULL,
-  validateHandoff,
+  buildAutoInstructions,
+  buildInstructions,
+  configFrom,
+  continuationText,
+  deprecatedKeys,
   detectChatLang,
+  firstUserMessage,
+  gate,
+  lastAnswer,
+  learnP,
+  linesFor,
   mergeLanguage,
-  trackSkillCall,
-  normalizePath,
-  tierSkills,
-  renderSkillSection,
-  endsWithQuestion,
-  stripQuoted,
+  parseProfile,
+  pickP,
+  realUserMessages,
+  renderHandoff,
+  saveProfile,
+  validateHandoff,
 } from '../hooks/register'
-import type { Handoff, PEst, SkillUse } from '../hooks/register'
+import type { Handoff, PEst } from '../hooks/register'
 
-const TH = (p: number, window = 1_000_000, cfg = DEFAULTS) => thresholds(p, window, cfg)
 
-test('gate: below the call-count floor denies, at it opens', () => {
-  // P = 90k: C(40) = (1.7M + 40*90k) / 39 = 135.9k.
-  const g = gate({ tokens: 130_000, window: 1_000_000 }, TH(90_000), 'en')
-  expect(g.ok).toBe(false)
-  if (!g.ok) expect(g.reason).toContain('13.6%')
-  if (!g.ok) expect(g.reason).toContain('136k')
-  expect(gate({ tokens: 136_000, window: 1_000_000 }, TH(90_000), 'en')).toEqual({ ok: true, pct: 13.6 })
-})
+const ORCA_ENV = { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' }
+const NON_ASCII = /[^\x00-\x7F]/
 
-test('gate: missing usage denies', () => {
-  const g = gate({}, TH(90_000), 'en')
-  expect(g.ok).toBe(false)
-  expect(gate({ tokens: 130_000 }, TH(90_000), 'en').ok).toBe(false)
-})
-
-test('gate: a 200k window keeps the same floor in tokens', () => {
-  const t = TH(90_000, 200_000)
-  expect(gate({ tokens: 135_000, window: 200_000 }, t, 'en').ok).toBe(false)
-  expect(gate({ tokens: 136_000, window: 200_000 }, t, 'en')).toEqual({ ok: true, pct: 68 })
-})
-
-test('gate: floorPct is an extra lower bound on a 1M window', () => {
-  const cfg = { ...DEFAULTS, floorPct: 20 }
-  const t = TH(65_000, 1_000_000, cfg)
-  expect(gate({ tokens: 190_000, window: 1_000_000 }, t, 'en').ok).toBe(false)
-  expect(gate({ tokens: 200_000, window: 1_000_000 }, t, 'en').ok).toBe(true)
-})
-
-test('nudgeLevel: starts at the node tier, steps by nudgeStepPct, urgent at 350k', () => {
-  // P = 90k on 1M: node C(20) = 184.2k.
-  const t = TH(90_000)
-  const step = 50_000
-  expect(nudgeLevel(184_000, undefined, t, step)).toBe('none')
-  expect(nudgeLevel(185_000, undefined, t, step)).toBe('soft')
-  expect(nudgeLevel(230_000, 185_000, t, step)).toBe('none')
-  expect(nudgeLevel(235_000, 185_000, t, step)).toBe('soft')
-  expect(nudgeLevel(350_000, undefined, t, step)).toBe('urgent')
-  // Crossing into urgent escalates at once.
-  expect(nudgeLevel(350_000, 340_000, t, step)).toBe('urgent')
-})
-
-test('nudgeLevel: start raised to floor', () => {
-  const t = TH(65_000, 1_000_000, { ...DEFAULTS, floorPct: 30 })
-  expect(nudgeLevel(299_000, undefined, t, 50_000)).toBe('none')
-  expect(nudgeLevel(300_000, undefined, t, 50_000)).toBe('soft')
-})
-
-test('callsToTokens: P=87k matches the spec table', () => {
-  expect(Math.round(callsToTokens(20, 87_000, 105_000) / 1000)).toBe(147)
-  expect(Math.round(callsToTokens(10, 87_000, 105_000) / 1000)).toBe(213)
-  expect(Math.round(callsToTokens(8, 87_000, 105_000) / 1000)).toBe(249)
-})
-
-test('thresholds: the cold tier is the break-even of floorCalls + 20 calls', () => {
-  // P = 103k, F = 170k: C(40) = 149.2k, C(60) = (1.7M + 60 * 103k) / 59 = 133.6k.
-  const t = thresholds(103_000, 1_000_000, DEFAULTS)
-  expect(Math.round(t.floor / 1000)).toBe(149)
-  expect(t.cold).toBe(callsToTokens(60, 103_000, 170_000))
-  expect(Math.round(t.cold / 1000)).toBe(134)
-  // floorCalls moves it: C(30 + 20), with a dearer compaction so the p + 25k raise stays out of the way.
-  const dear = { ...DEFAULTS, floorCalls: 30, compactCostK: 300 }
-  expect(thresholds(103_000, 1_000_000, dear).cold).toBe(callsToTokens(50, 103_000, 300_000))
-})
-
-test('thresholds: the cold tier is capped at urgent and raised to p + 25k', () => {
-  const small = thresholds(87_000, 200_000, { ...DEFAULTS, compactCostK: 500 })
-  expect(small.urgent).toBe(160_000)
-  expect(small.cold).toBe(160_000)
-  expect(thresholds(100_000, 1_000_000, { ...DEFAULTS, compactCostK: 50 }).cold).toBe(125_000)
-})
-
-test('thresholds: 1M window, P=87k', () => {
-  const t = thresholds(87_000, 1_000_000, DEFAULTS)
-  expect(t.urgent).toBe(350_000)
-  expect(t.heavy).toBe(false)
-  expect(t.floor < t.node && t.node < t.work && t.work < t.urgent).toBe(true)
-})
-
-test('thresholds: 200k window clamps', () => {
-  const t = thresholds(87_000, 200_000, DEFAULTS)
-  expect(t.urgent).toBe(160_000)
-  expect(Math.max(t.floor, t.node, t.work)).toBeLessThanOrEqual(t.urgent)
-  expect(t.heavy).toBe(false) // small window is not a heavy harness
-})
-
-test('thresholds: P=200k is heavy', () => {
-  expect(thresholds(220_000, 1_000_000, DEFAULTS).heavy).toBe(true) // C(15)=357k >= 350k
-  expect(thresholds(200_000, 1_000_000, DEFAULTS).heavy).toBe(false) // C(15)=336k
-})
-
-test('thresholds: floorPct is an extra lower bound', () => {
-  expect(thresholds(40_000, 1_000_000, { ...DEFAULTS, floorPct: 20 }).floor).toBe(200_000)
-})
-
-test('thresholds: every tier is at least P + 25k, even above urgentK', () => {
-  const t = thresholds(63_000, 1_000_000, { ...DEFAULTS, urgentK: 50 })
-  expect(t.urgent).toBe(88_000)
-  expect(Math.min(t.floor, t.node, t.work)).toBeGreaterThanOrEqual(88_000)
-})
-
-test('thresholds: the minimum gain leaves default tiers unchanged', () => {
-  const t = thresholds(87_000, 1_000_000, DEFAULTS)
-  expect([t.floor, t.node, t.work, t.urgent].map(v => Math.round(v / 1000))).toEqual([133, 181, 215, 350])
-})
-
-test('thresholds: calibrated defaults at the measured P=89k', () => {
-  // F 170k; floor C(40), node C(20), work C(15), cold C(60).
-  const t = thresholds(89_000, 1_000_000, DEFAULTS)
-  expect([t.cold, t.floor, t.node, t.work, t.urgent].map(v => Math.round(v / 1000))).toEqual([119, 135, 183, 217, 350])
-})
-
-test('configFrom: calls clamp to >= 2', () => {
-  expect(configFrom({ nodeCalls: 1 }).nodeCalls).toBe(2)
-  expect(configFrom({ workCalls: 'x' }).workCalls).toBe(DEFAULTS.workCalls)
-})
-
-test('deprecatedKeys: lists the old keys that were set', () => {
-  expect(deprecatedKeys({ minSavingK: 40, floorPct: 15 })).toEqual(['minSavingK'])
-})
+// ---- handoff, instructions, continuation ----
 
 const HANDOFF: Handoff = {
   node: 'plan 已落盘 → 开始实现',
@@ -314,16 +191,12 @@ test('instructions: original request trimmed after lessons, before decisions', (
   expect(out).toContain('DECISION_KEEP')
 })
 
+
 // ---- compact_now tool and queue ----
 // The module under test is loaded fresh by the harness, so its state is read through
 // effects (files, status line, tool results), never through an imported binding.
 
 const testZh = (name: string, body: TestBody) => test(name, { options: { language: 'zh' } }, body)
-
-// The pre-0.14 cost model (F 105k, payback 20/10/8 calls): mechanism tests keep their hand-checked numbers under it.
-const LEGACY = { floorCalls: 20, nodeCalls: 10, workCalls: 8, compactCostK: 105 }
-const LEGACY_CFG = { ...DEFAULTS, ...LEGACY }
-const testZhLegacy = (name: string, body: TestBody) => test(name, { options: { language: 'zh', ...LEGACY } }, body)
 
 type On = Parameters<TestBody>[1]
 type Dollar = Parameters<TestBody>[0]
@@ -346,53 +219,26 @@ function engine(
   const messages = [{ role: 'user', text: '请继续做 Task 3', toolUses: [] }]
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess1' }))
-  const fail = { usage: false, invalidate: false }
-  const usageCalls: unknown[] = []
-  on('session.usage', async (_, e) => {
-    usageCalls.push(e)
+  const fail = { usage: false }
+  on('session.usage', async () => {
     if (fail.usage) throw new Error('usage unsupported')
-    return { value: { startedAt: 0, context: usage, rateLimits: [] } }
+    return { value: { startedAt: 0, context: usage, rateLimits: [] } as never }
   })
-  on('session.messages', () => ({ value: messages }))
-  const model = { id: 'opus-x' }
-  on('session.model', () => ({ value: model.id }))
+  on('session.messages', () => ({ value: messages as never }))
   const agents: { id: string; status: string; parentId?: string }[] = []
   on('agent.list', () => ({ value: agents as never }))
   on('tool.register', (_, e) => {
     registered.push(e as never)
     return { value: { tool: TOOL_FULL } }
   })
-  const describeHook: { run?: () => Promise<unknown> } = {}
-  on('tool.describe', async (_, e) => {
-    await describeHook.run?.()
-    return { description: e.description }
-  })
-  const invalidated: string[] = []
-  on('ui.invalidate', (_, e) => {
-    if (fail.invalidate) throw new Error("invalidate unsupported")
-    invalidated.push(e.event)
-    return { value: undefined }
-  })
   on('fs.write', (_, e) => {
     files.set(key(e.path), e.text)
     return { value: undefined }
   })
   const fsFlags = { failRead: false }
-  // Paths read through $.fs.read, and symlink targets for $.fs.stat's realPath.
-  const reads: string[] = []
-  const links = new Map<string, string>()
   on('fs.read', (_, e) => {
-    if (!key(e.path).includes('/self-compact/')) reads.push(key(e.path))
     if (fsFlags.failRead) return { deny: 'EIO' }
     return files.has(key(e.path)) ? { value: files.get(key(e.path)) as string } : { deny: 'ENOENT' }
-  })
-  on('fs.stat', (_, e) => {
-    const p = key(e.path).replace(/\/+$/, '')
-    const target = links.get(p) ?? p
-    const real = e.resolve ? { realPath: target } : {}
-    if (files.has(target)) return { value: { kind: 'file' as const, size: (files.get(target) as string).length, mtimeMs: 0, isLink: target !== p, ...real } }
-    if ([...files.keys()].some(k => k.startsWith(`${target}/`))) return { value: { kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: target !== p, ...real } }
-    return { deny: 'ENOENT' }
   })
   on('fs.exists', (_, e) => ({ value: files.has(key(e.path)) }))
   on('ui.status', (_, e) => {
@@ -409,7 +255,7 @@ function engine(
     ask.calls.push(e)
     if (ask.answer === null) throw new Error('dismissed')
     const qs = (e as unknown as { questions: { question: string }[] }).questions
-    return { result: { questions: qs, answers: { [qs[0].question]: ask.answer } } }
+    return { result: { questions: qs, answers: { [qs[0]!.question]: ask.answer } } }
   })
   // Scripted outcomes of session.compact, one per call; the last one repeats.
   const compactPlan: ('ok' | 'busy' | 'throw' | 'abort')[] = ['ok']
@@ -455,8 +301,8 @@ function engine(
     (files.get(`${ROOT}/log.jsonl`) ?? '')
       .split('\n')
       .filter(Boolean)
-      .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number })
-  return { ask, describeHook, usageCalls, clock, files, registered, invalidated, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, reads, links, messages, fail, agents, model }
+      .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number; trigger?: string; tokens?: number; unconfirmed?: boolean; injected?: boolean; pSample?: number; langSource?: string })
+  return { ask, clock, files, registered, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, messages, fail, agents }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -473,9 +319,9 @@ testZh('tool: registered undeferred on start', async ($, on) => {
   const w = engine(on)
   await start($)
   expect(w.registered.length).toBe(1)
-  expect(w.registered[0].name).toBe('compact_now')
-  expect(w.registered[0].isDeferred).toBe(false)
-  expect(w.registered[0].description.length > 100).toBe(true)
+  expect(w.registered[0]!.name).toBe('compact_now')
+  expect(w.registered[0]!.isDeferred).toBe(false)
+  expect(w.registered[0]!.description.length > 100).toBe(true)
 })
 
 testZh('tool: subagent call denied', async ($, on) => {
@@ -513,12 +359,12 @@ testZh('tool: a structured Orca session applies the floor', async ($, on) => {
   expect(w.handoffs()).toEqual([])
 })
 
-testZhLegacy('tool: below floor denied with pct', async ($, on) => {
+testZh('tool: below floor denied with pct', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   await start($)
   const r = await call($, HANDOFF)
   expect(r.deny).toContain('12%')
-  expect(r.deny).toContain('15%')
+  expect(r.deny).toContain('12.5%')
   expect(w.handoffs()).toEqual([])
   expect(w.statuses).toEqual([])
   expect(w.log().at(-1)?.result).toBe('denied:gate')
@@ -569,68 +415,14 @@ testZh('tool: below floor, a decline logs the answer it got', async ($, on) => {
   expect(w.log().at(-1)).toMatchObject({ result: 'denied:declined', reason: 'answer: 改天再说' })
 })
 
-testZhLegacy('tool: below floor without user_requested never asks', async ($, on) => {
+testZh('tool: below floor without user_requested never asks', async ($, on) => {
   const w = engine(on, { tokens: 120_000, window: 1_000_000 })
   w.ask.answer = '现在压缩'
   const asked = w.ask.calls
   await start($)
   const r = await call($, HANDOFF)
-  expect(r.deny).toContain('15%')
+  expect(r.deny).toContain('12.5%')
   expect(asked.length).toBe(0)
-})
-
-// ---- cold_next ----
-// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119k.
-
-test('tool: cold_next between the cold tier and the floor queues with no dialog', { options: LEGACY }, async ($, on) => {
-  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
-  w.ask.answer = 'Compact now'
-  await start($)
-  const denied = await call($, HANDOFF)
-  expect(denied.deny).toContain('150k')
-  const r = await call($, { ...HANDOFF, cold_next: true })
-  expect(r.deny).toBeUndefined()
-  expect(w.ask.calls.length).toBe(0)
-  expect(w.handoffs().length).toBe(1)
-  expect(w.log().at(-1)).toMatchObject({ result: 'queued', cold: true })
-})
-
-test('tool: cold_next below the cold tier is denied naming the cold tier, even when user_requested', { options: LEGACY }, async ($, on) => {
-  const w = engine(on, { tokens: 110_000, window: 1_000_000 })
-  w.ask.answer = 'Compact now'
-  await start($)
-  const r = await call($, { ...HANDOFF, cold_next: true, user_requested: true })
-  expect(r.deny).toContain('cold-tier threshold')
-  expect(r.deny).toContain('119k')
-  expect(w.ask.calls.length).toBe(0)
-  expect(w.handoffs()).toEqual([])
-  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', cold: true })
-})
-
-test('tool: only cold_next === true selects the cold tier', { options: LEGACY }, async ($, on) => {
-  const w = engine(on, { tokens: 135_000, window: 1_000_000 })
-  await start($)
-  for (const v of ['true', 1, false]) expect((await call($, { ...HANDOFF, cold_next: v })).deny).toContain('150k')
-  expect(w.handoffs()).toEqual([])
-})
-
-testZh('tool: cold_next below the cold tier reads in Chinese', async ($, on) => {
-  engine(on, { tokens: 110_000, window: 1_000_000 })
-  await start($)
-  const r = await call($, { ...HANDOFF, cold_next: true })
-  expect(r.deny).toContain('冷启动门槛')
-})
-
-test('tool description names cold_next and its floor', { options: LEGACY }, async ($, on) => {
-  const w = engine(on)
-  await start($)
-  expect(w.registered[0].description).toContain('cold_next=true (next request >1h away): floor 119k (12%)')
-})
-
-testZhLegacy('tool description (zh) names cold_next and its floor', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  expect(w.registered[0].description).toContain('cold_next=true（下次请求在 1 小时后）：下限 119k（12%）')
 })
 
 testZh('tool: missing usage denies without throwing', async ($, on) => {
@@ -678,79 +470,7 @@ testZh('tool: a compaction the plugin did not run replaces the last step total',
   expect(r.deny).toContain('8%')
 })
 
-test('buildFallbackInstructions: preamble, language, skills, request and the previous handoff', () => {
-  const en = buildFallbackInstructions('en', {
-    language: { chat: 'Chinese', outputs: [] },
-    hotSkills: ['alpha', 'beta'],
-    intent: 'ship the retro',
-    prev: { standing_orders: ['no push'], pending: ['agent A reports back'] },
-  })
-  expect(en).toContain('not requested at a task node')
-  expect(en).toContain('Next step')
-  expect(en).toContain('Chinese')
-  expect(en).toContain('alpha, beta')
-  expect(en).toContain('ship the retro')
-  expect(en).toContain('- no push')
-  expect(en).toContain('- agent A reports back')
-  const zh = buildFallbackInstructions('zh', { prev: { standing_orders: ['不要 push'], pending: [] } })
-  expect(zh).toContain('不是在任务节点上发起的')
-  expect(zh).toContain('- 不要 push')
-  expect(zh).not.toContain('待处理')
-  // Bare: preamble only.
-  expect(buildFallbackInstructions('en', {})).toBe(STRINGS.en.genericPreamble)
-})
-
-test('buildFallbackInstructions: stays within INSTRUCTIONS_CAP, the request goes first, then pending items', () => {
-  const big = 'x'.repeat(INSTRUCTIONS_CAP)
-  const prev = { standing_orders: ['keep me'], pending: ['p1', 'p2'] }
-  const noIntent = buildFallbackInstructions('en', { intent: big, prev })
-  expect(noIntent.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
-  expect(noIntent).not.toContain('xxxx')
-  expect(noIntent).toContain('- p2')
-  const manyPending = { standing_orders: ['keep me'], pending: Array.from({ length: 400 }, (_, i) => `pending item ${i}`) }
-  const trimmed = buildFallbackInstructions('en', { prev: manyPending })
-  expect(trimmed.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
-  expect(trimmed).toContain('- keep me')
-  expect(trimmed).toContain('pending item 0')
-  expect(trimmed).not.toContain('pending item 399')
-})
-
 const COMPACT_MSGS = [{ role: 'user', text: 'x', toolUses: [] }]
-
-test('session.compact: an idle or auto compaction with no instructions gets the fallback', { options: { language: 'zh', idleCompact: false, idleColdGate: false } }, async ($, on) => {
-  const w = engine(on, { window: 1_000_000 })
-  await start($)
-  await modelStep($, w, 65_000)
-  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.compactCalls[0]).toContain('不是在任务节点上发起的')
-  expect(w.compactCalls[0]).toContain('下一步')
-  // A manual /compact with no text is covered too, and so is a precompute.
-  await $.session.compact({ trigger: 'manual', instructions: '  ', messages: COMPACT_MSGS } as never)
-  expect(w.compactCalls[1]).toContain('不是在任务节点上发起的')
-  await $.session.compact({ trigger: 'precompute', messages: COMPACT_MSGS } as never)
-  expect(w.compactCalls[2]).toContain('不是在任务节点上发起的')
-  expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([
-    ['auto', true],
-    ['manual', true],
-    ['precompute', true],
-  ])
-})
-
-test('session.compact: the fallback carries the request and the previous handoff of this session', { options: { language: 'zh', idleCompact: false } }, async ($, on) => {
-  const w = await queued($, on)
-  await w.clock.advance(1_500)
-  expect(w.compactCalls.length).toBe(1)
-  w.usage.tokens = 200_000
-  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  const t = w.compactCalls[1]
-  expect(t).toContain('不是在任务节点上发起的')
-  expect(t).toContain('请继续做 Task 3')
-  expect(t).toContain('- 不要 push')
-  expect(t).toContain('- 代码注释只用英文')
-  expect(t).toContain('- 后台 agent A：完成后通知')
-  expect(t.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
-})
 
 testZh('session.compact: typed instructions, plugin compactions and subagents are left alone', async ($, on) => {
   const w = engine(on, { window: 1_000_000 })
@@ -764,384 +484,6 @@ testZh('session.compact: typed instructions, plugin compactions and subagents ar
   expect(w.compactCalls[2]).toBe('')
   // Only the main-session compactions the plugin did not start get an `external` row, injected or not.
   expect(w.log().filter(l => l.result === 'external').map(l => [l.trigger, l.injected])).toEqual([['manual', false]])
-})
-
-test('session.compact: with no data root the fallback still runs, without the request', async ($, on) => {
-  const w = engine(on, { window: 1_000_000 }, { HOME: '' })
-  await start($)
-  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
-})
-
-// Default P is 90k, so the cold tier is C(40) = 119k on a 1M window.
-const externalRows = (w: ReturnType<typeof engine>) =>
-  w.log().filter(l => l.result === 'external') as unknown as { trigger: string; injected: boolean; skipped?: boolean; pct?: number }[]
-
-test('session.compact: an idle auto compaction below the cold tier is skipped and logged', { options: { idleCompact: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(typeof r.skip).toBe('string')
-  expect(w.compactCalls.length).toBe(0)
-  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped, l.pct])).toEqual([['auto', false, true, 10]])
-})
-
-test('session.compact: an auto compaction at or above the cold tier runs with the fallback', { options: { idleCompact: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 130_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.compactCalls[0]).toBe(STRINGS.en.genericPreamble)
-  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped])).toEqual([['auto', true, undefined]])
-})
-
-test('session.compact: manual, plugin, precompute and subagent compactions below the cold tier are not skipped', async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
-  await start($)
-  for (const extra of [{ trigger: 'manual' }, { trigger: 'plugin' }, { trigger: 'precompute' }, { trigger: 'auto', agentId: 'sub1' }]) {
-    const r = await $.session.compact({ ...extra, messages: COMPACT_MSGS } as never)
-    expect(r.skip).toBeUndefined()
-  }
-  expect(w.compactCalls.length).toBe(4)
-  expect(externalRows(w).some(l => l.skipped === true)).toBe(false)
-})
-
-test('session.compact: an auto compaction with unreadable usage is not skipped', async ($, on) => {
-  const unknown = engine(on, { window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(unknown.compactCalls.length).toBe(1)
-})
-
-test('session.compact: an auto compaction is not skipped when usage throws', async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
-  await start($)
-  w.fail.usage = true
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-})
-
-test('session.compact: idleColdGate=false lets a cold-tier idle compaction run', { options: { idleCompact: false, idleColdGate: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-  expect(externalRows(w).some(l => l.skipped === true)).toBe(false)
-})
-
-test('configFrom: idleColdGate defaults on, "false" and "0" turn it off', () => {
-  expect(configFrom(undefined).idleColdGate).toBe(true)
-  expect(configFrom({ idleColdGate: false }).idleColdGate).toBe(false)
-  expect(configFrom({ idleColdGate: 'false' }).idleColdGate).toBe(false)
-  expect(configFrom({ idleColdGate: '0' }).idleColdGate).toBe(false)
-})
-
-// ---- idle compaction check ----
-// P = 90k on a 1M window: cold tier 120k, urgent 350k. The default usage (200k) is above the cold tier.
-
-const IDLE_MS = 50 * 60_000
-const IDLE_OPTS = { turnEndCheck: false }
-const idleTest = (name: string, body: TestBody, options: Record<string, unknown> = {}) =>
-  test(name, { options: { ...IDLE_OPTS, ...options } }, body)
-const idleRows = (w: ReturnType<typeof engine>) => w.log().filter(l => l.result === 'idle-check') as unknown as { pct: number; idleMin: number }[]
-
-/** A finished main turn: the idle timer is armed. */
-async function idleArmed($: Dollar, on: On, usage?: { tokens?: number; window?: number }) {
-  const w = engine(on, usage)
-  await start($)
-  await turnStart($, 't1')
-  await turnComplete($, 't1')
-  return w
-}
-
-idleTest('idle check: submitted when the idle timer expires, with pct and idleMin logged', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(IDLE_MS - 1)
-  expect(w.submits).toEqual([])
-  await w.clock.advance(1)
-  expect(w.submits.length).toBe(1)
-  const t = w.submits[0].text
-  expect(t).toContain('[self-compact idle check]')
-  expect(t).toContain('idle for about 50 minutes')
-  expect(t).toContain('context 20%')
-  expect(t).toContain('cold_next=true')
-  expect(t).toContain('skip: <one-line reason>')
-  for (const n of ['(1)', '(2)', '(3)']) expect(t).toContain(n)
-  expect(idleRows(w)).toMatchObject([{ pct: 20, idleMin: 50 }])
-})
-
-idleTest('idle check: reads in Chinese under language zh', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(IDLE_MS)
-  const t = w.submits[0].text
-  expect(t).toContain('[self-compact 空闲自检]')
-  expect(t).toContain('空闲约 50 分钟')
-  expect(t).toContain('cold_next=true')
-  expect(t).toContain('skip: <一句理由>')
-  expect(t).toContain('等用户回复本身不算块没收尾')
-  for (const n of ['（1）', '（2）', '（3）']) expect(t).toContain(n)
-}, { language: 'zh' })
-
-idleTest('idle check: idleCompactAfterMin sets the delay', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(10 * 60_000 - 1)
-  expect(w.submits).toEqual([])
-  await w.clock.advance(1)
-  expect(w.submits.length).toBe(1)
-  expect(idleRows(w)[0].idleMin).toBe(10)
-}, { idleCompactAfterMin: 10 })
-
-idleTest('idle check: a new turn cancels it and the next turn end re-arms it', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(IDLE_MS - 60_000)
-  await turnStart($, 't2')
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits).toEqual([])
-  await turnComplete($, 't2')
-  await w.clock.advance(IDLE_MS - 1)
-  expect(w.submits).toEqual([])
-  await w.clock.advance(1)
-  expect(w.submits.length).toBe(1)
-})
-
-idleTest('idle check: a slash command does not cancel it', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(60_000)
-  await $.prompt.submit({ text: '/context', command: 'context', origin: { kind: 'composer' }, wait: false } as never)
-  await w.clock.advance(IDLE_MS - 60_000)
-  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(1)
-})
-
-idleTest('idle check: a typed message cancels it', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(60_000)
-  await userPrompt($, 'hello')
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
-})
-
-idleTest('idle check: a plugin-submitted message cancels it', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(60_000)
-  await $.prompt.submit({ text: 'continue', origin: { kind: 'plugin', name: 'self-compact' }, wait: false } as never)
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
-})
-
-idleTest('idle check: not submitted below the cold tier', async ($, on) => {
-  const w = await idleArmed($, on, { tokens: 119_000, window: 1_000_000 })
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-  expect(idleRows(w)).toEqual([])
-})
-
-idleTest('idle check: submitted at the cold tier', async ($, on) => {
-  const w = await idleArmed($, on, { tokens: 121_000, window: 1_000_000 })
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits.length).toBe(1)
-})
-
-idleTest('idle check: not submitted when usage cannot be read', async ($, on) => {
-  const w = await idleArmed($, on, { window: 1_000_000 })
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-})
-
-idleTest('idle check: not submitted when usage throws', async ($, on) => {
-  const w = await idleArmed($, on)
-  w.fail.usage = true
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-})
-
-idleTest('idle check: not submitted while a compaction is pending or running', async ($, on) => {
-  const w = engine(on)
-  w.wait.compactMs = 2 * IDLE_MS
-  await start($)
-  await turnStart($, 't1')
-  await call($, HANDOFF)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.statuses).toContain('compacting…')
-  await w.clock.advance(IDLE_MS)
-  expect(idleRows(w)).toEqual([])
-  expect(w.submits.filter(s => s.text.includes('idle check')).length).toBe(0)
-})
-
-idleTest('idle check: not submitted while a main-loop agent runs; a child agent, a finished one or a failing list do not stop it', async ($, on) => {
-  const w = await idleArmed($, on)
-  w.agents.push({ id: 'a1', status: 'running' })
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits).toEqual([])
-  w.agents[0] = { id: 'a2', status: 'running', parentId: 'a1' }
-  w.agents.push({ id: 'a3', status: 'completed' })
-  await turnStart($, 't2')
-  await turnComplete($, 't2')
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits.length).toBe(1)
-})
-
-idleTest('idle check: at most one per idle period; a skip is final until the next real turn', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits.length).toBe(1)
-  // The model answers the idle prompt with a skip.
-  await turnStart($, 'i1')
-  await turnComplete($, 'i1', false, 'skip: waiting for the user to reply')
-  await w.clock.advance(3 * IDLE_MS)
-  expect(w.submits.length).toBe(1)
-  expect(idleRows(w).length).toBe(1)
-  const declined = w.log().find(l => l.result === 'self-check:declined')
-  expect(declined?.reason).toBe('waiting for the user to reply')
-  // A real turn opens the next idle period.
-  await turnStart($, 't2')
-  await turnComplete($, 't2')
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits.length).toBe(2)
-  expect(idleRows(w).length).toBe(2)
-})
-
-idleTest('idle check: compact_now with cold_next=true on the idle turn queues and compacts', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(IDLE_MS)
-  await turnStart($, 'i1')
-  const r = await call($, { ...HANDOFF, cold_next: true })
-  expect(r.deny).toBeUndefined()
-  await turnComplete($, 'i1')
-  await w.clock.advance(1_500)
-  expect(w.compactCalls.length).toBe(1)
-  const results = w.log().map(l => l.result)
-  expect(results).toContain('idle-check')
-  expect(results).toContain('queued')
-  expect(results).toContain('self-check:compacted')
-  // The continuation is a new real turn: the idle period is open again.
-  expect(w.submits.some(s => s.text.includes('实现 Task 1'))).toBe(true)
-})
-
-idleTest('idle check: idleCompact=false never submits', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(3 * IDLE_MS)
-  expect(w.submits).toEqual([])
-}, { idleCompact: false })
-
-idleTest('idle check: enabled=false and DISABLE_COMPACT=1 never submit', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-}, { enabled: false })
-
-test('idle check: DISABLE_COMPACT=1 never submits', { options: IDLE_OPTS }, async ($, on) => {
-  const w = engine(on, undefined, { DISABLE_COMPACT: '1' })
-  await start($)
-  await turnStart($, 't1')
-  await turnComplete($, 't1')
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-})
-
-idleTest('idle check: a non-interactive session that is not an Orca chat never submits', async ($, on) => {
-  const w = engine(on)
-  await start($, false)
-  await turnStart($, 't1')
-  await turnComplete($, 't1')
-  await w.clock.advance(2 * IDLE_MS)
-  expect(w.submits).toEqual([])
-})
-
-idleTest('idle check: an Orca structured chat submits', async ($, on) => {
-  const w = engine(on, undefined, { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'a1' })
-  await start($, false)
-  await turnStart($, 't1')
-  await turnComplete($, 't1')
-  await w.clock.advance(IDLE_MS)
-  expect(w.submits.length).toBe(1)
-})
-
-idleTest('idle check: a subagent turn neither cancels nor arms it', async ($, on) => {
-  const w = await idleArmed($, on)
-  await w.clock.advance(60_000)
-  await $.turn.start({ text: 'x', turnId: 's1', agentId: 'sub1' } as never)
-  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 's1', reason: 'answer', agentId: 'sub1' } as never)
-  await w.clock.advance(IDLE_MS - 60_000)
-  expect(w.submits.length).toBe(1)
-})
-
-test('session.compact: with idleCompact, an engine auto compaction below the urgent tier is skipped and logged', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(typeof r.skip).toBe('string')
-  expect(r.skip).toContain('urgent tier')
-  expect(w.compactCalls.length).toBe(0)
-  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped, l.pct])).toEqual([['auto', false, true, 20]])
-})
-
-test('session.compact: with idleCompact, a threshold auto-compact at or above the urgent tier runs', async ($, on) => {
-  const w = engine(on, { tokens: 350_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-  expect(externalRows(w).map(l => [l.trigger, l.injected, l.skipped])).toEqual([['auto', true, undefined]])
-})
-
-test('session.compact: with idleCompact, a small compaction window keeps the bound 50k under the limit', async ($, on) => {
-  // Limit 200k: urgent is 160k, the engine's threshold sits near 167k; the bound is min(160k, 150k).
-  const w = engine(on, { tokens: 155_000, window: 1_000_000 })
-  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 200_000 }
-  await start($)
-  await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(w.compactCalls.length).toBe(1)
-})
-
-test('session.compact: with idleCompact, manual, precompute, plugin and subagent compactions are not skipped', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  await start($)
-  for (const extra of [{ trigger: 'manual' }, { trigger: 'plugin' }, { trigger: 'precompute' }, { trigger: 'auto', agentId: 'sub1' }]) {
-    const r = await $.session.compact({ ...extra, messages: COMPACT_MSGS } as never)
-    expect(r.skip).toBeUndefined()
-  }
-  expect(w.compactCalls.length).toBe(4)
-})
-
-test('session.compact: with idleCompact, an engine auto compaction with unreadable usage is not skipped', async ($, on) => {
-  const w = engine(on, { window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-})
-
-test('session.compact: idleCompact=false and idleColdGate=false leave every auto compaction alone', { options: { idleCompact: false, idleColdGate: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(r.skip).toBeUndefined()
-  expect(w.compactCalls.length).toBe(1)
-})
-
-test('session.compact: idleCompact takes over from idleColdGate=false', { options: { idleColdGate: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  await start($)
-  const r = await $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS } as never)
-  expect(typeof r.skip).toBe('string')
-  expect(w.compactCalls.length).toBe(0)
-})
-
-test('configFrom: idleCompact defaults on, idleCompactAfterMin defaults to 50 and has a floor of 1', () => {
-  expect(configFrom(undefined).idleCompact).toBe(true)
-  expect(configFrom({ idleCompact: false }).idleCompact).toBe(false)
-  expect(configFrom({ idleCompact: 'false' }).idleCompact).toBe(false)
-  expect(configFrom({ idleCompact: '0' }).idleCompact).toBe(false)
-  expect(configFrom(undefined).idleCompactAfterMin).toBe(50)
-  expect(configFrom({ idleCompactAfterMin: 30 }).idleCompactAfterMin).toBe(30)
-  expect(configFrom({ idleCompactAfterMin: 0 }).idleCompactAfterMin).toBe(1)
-  expect(configFrom({ idleCompactAfterMin: 'x' }).idleCompactAfterMin).toBe(50)
 })
 
 testZh('tool: a compaction without a reported size leaves no stale reading', async ($, on) => {
@@ -1172,18 +514,6 @@ testZh('tool: missing fields denied', async ($, on) => {
   expect(r.deny).toContain('next')
   expect(r.deny).toContain('objective')
   expect(w.handoffs()).toEqual([])
-})
-
-testZh('tool: after AskUserQuestion denied', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
-  const r = await call($, HANDOFF)
-  expect(r.deny).toContain('提问')
-  expect(w.handoffs()).toEqual([])
-  // A tool call in between clears it.
-  await bash($)
-  expect((await call($, HANDOFF)).deny).toBeUndefined()
 })
 
 testZh('tool: disabled by DISABLE_COMPACT', async ($, on) => {
@@ -1258,25 +588,8 @@ testZh('stale after 4 tool calls drops request', async ($, on) => {
   expect(w.log().filter(l => l.result === 'stale').length).toBe(1)
 })
 
-// ---- executor and continuation ----
-
 const turnStart = ($: Dollar, turnId: string) => $.turn.start({ text: 'x', turnId } as never)
-const expectEnCriteria = (t: string) => {
-  expect(t).toContain('break-even line')
-  expect(t).toContain('necessary, not sufficient')
-  expect(t).toContain('(1)')
-  expect(t).toContain('(2)')
-  expect(t).toContain('(3)')
-  expect(t).not.toMatch(/do not judge|already checked/)
-}
-const expectZhCriteria = (t: string) => {
-  expect(t).toContain('回本线')
-  expect(t).toContain('必要条件')
-  expect(t).toContain('（1）')
-  expect(t).toContain('（2）')
-  expect(t).toContain('（3）')
-  expect(t).not.toMatch(/不用再判断|已确认现在压缩划算/)
-}
+
 const turnComplete = ($: Dollar, turnId: string, isAborted = false, answer = '') =>
   $.turn.complete({
     answer: answer,
@@ -1311,11 +624,11 @@ testZh('executor: compacts after turn and submits continuation with next', async
   expect(w.statuses.at(-1)).toBeUndefined()
   expect(w.toasts).toEqual(['压缩 20% → 8%'])
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('下一步：实现 Task 1')
-  expect(w.submits[0].text).toContain('20% → 8%')
-  expect(w.submits[0].text).toContain('不要 push')
-  expect(w.submits[0].text).toContain('后台 agent A：完成后通知')
-  expect(w.submits[0].text).toContain('~/.claude/projects/*/sess1.jsonl')
+  expect(w.submits[0]!.text).toContain('下一步：实现 Task 1')
+  expect(w.submits[0]!.text).toContain('20% → 8%')
+  expect(w.submits[0]!.text).toContain('不要 push')
+  expect(w.submits[0]!.text).toContain('后台 agent A：完成后通知')
+  expect(w.submits[0]!.text).toContain('~/.claude/projects/*/sess1.jsonl')
   // Nothing left queued: a later turn end does not compact again.
   await turnStart($, 't2')
   await turnComplete($, 't2')
@@ -1347,8 +660,6 @@ testZh('executor: structured Orca compacts through the command before continuing
   expect(w.submits[0]?.text).toContain('20% → 8%')
   expect(w.log().at(-1)?.result).toBe('done')
 })
-
-const ORCA_ENV = { ORCA_STRUCTURED_SESSION: '1', ORCA_AGENT_SESSION_ID: 'orca_session_id:sdk' }
 
 /** A structured Orca chat whose queued compaction is due: `run` stands in for the engine's /compact command. */
 async function orcaDue($: Dollar, on: On, run: (w: ReturnType<typeof engine>, args: string) => Promise<void> | void) {
@@ -1409,7 +720,7 @@ testZh('executor: after an unconfirmed Orca compaction a small step is learned a
 testZh('session.compact: a wrapped manual /compact still reaches the Orca attempt', async ($, on) => {
   const w = await orcaDue($, on, async (w, args) => {
     // Usage and transcript stay put, so only the hook result can confirm it.
-    w.wait.afterTokens = w.usage.tokens
+    w.wait.afterTokens = w.usage.tokens as number
     await $.session.compact({ trigger: 'manual', instructions: `Engine preface.\n${args}`, messages: COMPACT_MSGS } as never)
   })
   const row = w.log().at(-1)
@@ -1578,8 +889,8 @@ testZh('auto-compact preempts', async ($, on) => {
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(0)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('9%')
-  expect(w.submits[0].text).toContain('下一步：实现 Task 1')
+  expect(w.submits[0]!.text).toContain('9%')
+  expect(w.submits[0]!.text).toContain('下一步：实现 Task 1')
   expect(w.statuses.at(-1)).toBeUndefined()
   expect(w.log().at(-1)?.result).toBe('preempted')
 })
@@ -1592,7 +903,7 @@ testZh('new user turn drops next', async ($, on) => {
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
   expect(w.submits.length).toBe(2) // the user's own prompt, then the continuation
-  const cont = w.submits[1].text
+  const cont = w.submits[1]!.text
   expect(cont).not.toContain('实现 Task 1')
   expect(cont).toContain('已压缩，按用户最新指令继续')
   expect(cont).toContain('不要 push')
@@ -1626,8 +937,6 @@ testZh('log line written on done', async ($, on) => {
   expect(row?.durationMs).toBe(40_000)
 })
 
-// ---- nudges, stop-hook release ----
-
 type W = ReturnType<typeof engine>
 
 /** One main-loop model request that reports `total` context tokens (window 1M). */
@@ -1644,123 +953,6 @@ async function modelStep($: Dollar, w: W, total: number, agentId?: string) {
 const ctxOf = async ($: Dollar) => ((await bash($)).context ?? []).join(' ')
 
 const stop = ($: Dollar) => $.classic.Stop({ stop_hook_active: false } as never)
-
-testZhLegacy('nudge: none below 20%', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 190_000)
-  expect(await ctxOf($)).toBe('')
-})
-
-testZh('nudge: soft at 20 then every 5', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  const first = await ctxOf($)
-  expect(first).toContain('30%')
-  expect(first).toContain('compact_now')
-  expect(first).not.toContain('下一个安全步骤')
-  await modelStep($, w, 320_000)
-  expect(await ctxOf($)).toBe('')
-  await modelStep($, w, 350_000)
-  expect(await ctxOf($)).toContain('35%')
-  expect(await ctxOf($)).toBe('') // delivered once
-})
-
-testZh('nudge: urgent at 35', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 410_000)
-  const note = await ctxOf($)
-  expect(note).toContain('41%')
-  expect(note).toContain('下一个安全步骤')
-})
-
-testZh('nudge: rides next text tool result', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(w.submits).toEqual([])
-  expect(await ctxOf($)).toContain('30%')
-  // Taken by the tool result, so the prompt carries nothing.
-  await userPrompt($, '继续')
-  expect(w.submits.at(-1)?.context?.join(' ') ?? '').not.toContain('留意下一个节点')
-})
-
-testZh('nudge: falls back to the next prompt context', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  await userPrompt($, '继续')
-  expect(w.submits.at(-1)?.context?.join(' ')).toContain('30%')
-  expect(await ctxOf($)).toBe('')
-})
-
-testZh('nudge: silent while queued', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await call($, HANDOFF)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toBe('')
-})
-
-testZh('nudge: silent when disabled by DISABLE_COMPACT', async ($, on) => {
-  const w = engine(on, undefined, { DISABLE_COMPACT: '1' })
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toBe('') // disabled by DISABLE_COMPACT
-})
-
-testZh('nudge: silent for subagent steps', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000, 'sub1')
-  expect(await ctxOf($)).toBe('')
-})
-
-testZh('nudge: silent when non-interactive', async ($, on) => {
-  const w = engine(on)
-  await start($, false)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toBe('')
-})
-
-testZh('nudge: counts afresh after a compaction', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-  w.usage.tokens = 300_000
-  await turnStart($, 't1')
-  await call($, HANDOFF)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.compactCalls.length).toBe(1)
-  // The first step after a compaction is the post-compact size, not a nudge candidate.
-  await modelStep($, w, 80_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-})
-
-testZhLegacy('baseline: seeds P (baseline + 25k) while nothing is learned', async ($, on) => {
-  // First step 120k: P = 145k, floor C(20) = 208k.
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  await start($)
-  await modelStep($, w, 120_000)
-  expect((await call($, HANDOFF)).deny).toContain('208k')
-  w.usage.tokens = 210_000
-  expect((await call($, HANDOFF)).deny).toBeUndefined()
-})
 
 test('stop: queued compaction ends a blocked turn', { options: { language: 'zh', releaseStopHooks: true } }, async ($, on) => {
   const w = engine(on)
@@ -1799,8 +991,6 @@ test('stop: no forcing loop after a failed forced end', { options: { language: '
   expect((await stop($)).preventContinuation).toBe(true)
 })
 
-// ---- review fixes ----
-
 const sessionEnd = ($: Dollar, reason = 'clear') =>
   $.session.end({ reason, sessionId: 'sess1', resume: { id: 'sess1' } } as never)
 
@@ -1818,21 +1008,6 @@ testZh('session.end (/clear): a queued request and its timer do not leak into th
   expect(w.compactCalls.length).toBe(0)
 })
 
-testZhLegacy('session.end (/clear): nudge counters, notes and baseline start afresh', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-  await sessionEnd($)
-  // Same 30% again in the new session nudges again, and a 120k first step is the new baseline (floor 208k).
-  await modelStep($, w, 120_000)
-  w.usage.tokens = 140_000
-  expect((await call($, HANDOFF)).deny).toContain('208k')
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-})
-
 testZh('baseline: a resumed transcript (many messages) does not become the baseline', async ($, on) => {
   const w = engine(on, { tokens: 160_000, window: 1_000_000 })
   await start($)
@@ -1844,32 +1019,6 @@ testZh('baseline: a resumed transcript (many messages) does not become the basel
   await stream.result
   // With the 65k default the gate opens at 160k; a 400k baseline would have kept it shut.
   expect((await call($, HANDOFF)).deny).toBeUndefined()
-})
-
-testZh('nudge: counts afresh after an auto-compact or /compact the plugin did not run', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-  await modelStep($, w, 90_000) // context shrank: someone compacted
-  expect(await ctxOf($)).toBe('')
-  await modelStep($, w, 300_000)
-  expect(await ctxOf($)).toContain('30%')
-})
-
-testZh('nudge: a stale pre-queue nudge is not delivered after the compaction', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000) // nudge waits for a carrier
-  w.usage.tokens = 300_000
-  await turnStart($, 't1')
-  await call($, HANDOFF)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.compactCalls.length).toBe(1)
-  expect(await ctxOf($)).not.toContain('compact_now')
 })
 
 testZh('log: concurrent writers keep every line', async ($, on) => {
@@ -1926,7 +1075,7 @@ testZh('executor: after-compact size comes from the compaction result when prese
   w.wait.afterTokens = 200_000 // the usage reading still stale
   await w.clock.advance(1_500)
   expect(w.toasts).toEqual(['压缩 20% → 7%'])
-  expect(w.submits[0].text).toContain('20% → 7%')
+  expect(w.submits[0]!.text).toContain('20% → 7%')
 })
 
 test('realUserMessages: skips our continuation and the compact summary', () => {
@@ -1938,29 +1087,6 @@ test('realUserMessages: skips our continuation and the compact summary', () => {
   ]
   expect(realUserMessages(msgs)).toEqual(['真实消息'])
 })
-
-testZh('tool description (zh): short, with tiers, nodes, anti-nodes and the end-the-turn instruction', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(710)
-  for (const s of ['136k（14%）', '184k（18%）', '350k（35%）', '好节点', '反节点', '标出节点', '不要再调用']) expect(d).toContain(s)
-})
-
-test('configFrom: defaults, strings and booleans', () => {
-  expect(configFrom(undefined)).toEqual(DEFAULTS)
-  const c = configFrom({ floorPct: '20', urgentK: 300, nodeCalls: '', enabled: 'false' })
-  expect(c.floorPct).toBe(20)
-  expect(c.urgentK).toBe(300)
-  expect(c.nodeCalls).toBe(DEFAULTS.nodeCalls)
-  expect(c.enabled).toBe(false)
-  expect(configFrom({ enabled: false }).enabled).toBe(false)
-  expect(configFrom({ enabled: true }).enabled).toBe(true)
-})
-
-// ---- i18n ----
-
-const NON_ASCII = /[^\x00-\x7F]/
 
 test('configFrom: language accepts zh, anything else is en', () => {
   expect(configFrom(undefined).language).toBe('en')
@@ -1986,9 +1112,9 @@ test('i18n: default language is English for deny, toast and continuation', async
   await w.clock.advance(1_500)
   expect(w.toasts).toEqual(['compacted 20% → 8%'])
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('20% → 8%')
-  expect(w.submits[0].text).toContain('Next step: 实现 Task 1')
-  expect(w.submits[0].text).toContain('Standing orders (user\'s words)')
+  expect(w.submits[0]!.text).toContain('20% → 8%')
+  expect(w.submits[0]!.text).toContain('Next step: 实现 Task 1')
+  expect(w.submits[0]!.text).toContain('Standing orders (user\'s words)')
   expect(w.compactCalls[0]).toContain('## Standing orders (user\'s words)')
   expect(w.files.get(`${ROOT}/sess1/handoff-1.md`)).toContain('## Next step')
 })
@@ -2003,8 +1129,8 @@ test('i18n: zh config keeps Chinese strings', { options: { language: 'zh' } }, a
   await turnComplete($, 't1')
   await w.clock.advance(1_500)
   expect(w.toasts).toEqual(['压缩 20% → 8%'])
-  expect(w.submits[0].text).toContain('下一步：实现 Task 1')
-  expect(w.registered[0].description).toContain('好节点')
+  expect(w.submits[0]!.text).toContain('下一步：实现 Task 1')
+  expect(w.registered[0]!.description).toContain('默认就是压')
 })
 
 test('i18n: unknown language falls back to English', { options: { language: 'fr' } }, async ($, on) => {
@@ -2012,57 +1138,7 @@ test('i18n: unknown language falls back to English', { options: { language: 'fr'
   await start($)
   const r = await call($, HANDOFF)
   expect(r.deny).toContain('below the compaction threshold')
-  expect(w.registered[0].description).toContain('Good nodes')
-})
-
-test('tool description (en): short with tiers, nodes, anti-nodes and end-the-turn', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const d = w.registered[0].description
-  expect(d.length).toBeLessThanOrEqual(860)
-  for (const s of ['136k (14%)', '184k (18%)', '350k (35%)', 'Good nodes', 'Anti-nodes', 'flags nodes', 'end the turn now', 'call no more tools']) {
-    expect(d).toContain(s)
-  }
-  expect(d.replace(/[→·]/g, '')).not.toMatch(NON_ASCII)
-})
-test('prompts (en): thresholds are necessary, the three criteria decide', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  expectEnCriteria(await ctxOf($))
-  await modelStep($, w, 410_000)
-  const urgent = await ctxOf($)
-  expect(urgent).toContain('(1)')
-  expect(urgent).not.toMatch(/do not judge|already checked/)
-  for (const [k, f] of [
-    ['selfCheck', STRINGS.en.selfCheck('push', 20)],
-    ['selfCheckWork', STRINGS.en.selfCheckWork(20)],
-    ['selfCheckLong', STRINGS.en.selfCheckLong(20)],
-    ['topicSwitch', STRINGS.en.topicSwitch(20)],
-    ['nodeNudge', STRINGS.en.nodeNudge('push', 20)],
-  ] as const) {
-    expectEnCriteria(f)
-    if (k.startsWith('selfCheck')) expect(f).toContain('skip: <one-line reason>')
-  }
-  expect(STRINGS.zh.nudgeUrgent(40)).toContain('（1）')
-  for (const f of [STRINGS.zh.nudgeSoft(30), STRINGS.zh.selfCheckWork(20), STRINGS.zh.selfCheckLong(20), STRINGS.zh.topicSwitch(20)]) expectZhCriteria(f)
-})
-test('i18n: en nudges and stale note are English', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 300_000)
-  const soft = await ctxOf($)
-  expect(soft).toContain('[self-compact] Context 30%')
-  expect(soft).not.toMatch(NON_ASCII)
-  await modelStep($, w, 410_000)
-  expect(await ctxOf($)).toContain('next safe step')
-  await call($, HANDOFF)
-  for (let i = 0; i < 3; i++) await bash($)
-  const stale = (await bash($)).context?.join(' ') ?? ''
-  expect(stale).toContain('expired')
-  expect(stale).not.toMatch(NON_ASCII)
+  expect(w.registered[0]!.description).toContain('The default is to compact')
 })
 
 test('stop: releaseStopHooks=false registers no Stop release', { options: { language: 'zh', releaseStopHooks: false } }, async ($, on) => {
@@ -2083,466 +1159,12 @@ test('configFrom: releaseStopHooks defaults off, accepts true/"true"/"1"', () =>
   expect(configFrom({ releaseStopHooks: false }).releaseStopHooks).toBe(false)
 })
 
-// ---- autonomous triggers ----
-
-test('detectNode: strong and weak signals', () => {
-  const strong = (tool: string, input: unknown, kind: string) =>
-    expect(detectNode(tool, input)).toEqual({ kind, strength: 'strong' })
-  const weak = (tool: string, input: unknown, kind: string, result?: unknown) =>
-    expect(detectNode(tool, input, result)).toEqual({ kind, strength: 'weak' })
-  strong('Bash', { command: 'git tag v1.0.0' }, 'tag')
-  strong('Bash', { command: 'git merge feat' }, 'merge')
-  strong('Write', { file_path: '/g/docs/specs/2026-11-12-x-design.md' }, 'spec-plan')
-  strong('Edit', { file_path: '/g/docs/superpowers/plans/p.md' }, 'spec-plan')
-  strong('MultiEdit', { file_path: 'docs/spec/x.md' }, 'spec-plan')
-  strong('Write', { file_path: '/g/HANDOFF.md' }, 'handoff')
-  strong('Write', { file_path: '/g/notes/handoff-2.md' }, 'handoff')
-  strong('TodoWrite', { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'completed' }] }, 'todos-done')
-  // push, pr and sent are weak: the self-check declined 45/60, 42/58 and 33/40 of them.
-  weak('Bash', { command: 'git push origin main' }, 'push')
-  weak('Bash', { command: 'cd x && git push -u origin feat' }, 'push')
-  weak('Bash', { command: 'gh pr create --fill' }, 'pr')
-  weak('Bash', { command: 'gh pr merge 12' }, 'pr')
-  weak('Bash', { command: 'gh pr review 12 --comment' }, 'pr')
-  weak('Bash', { command: 'gh issue comment 3 --body ok' }, 'pr')
-  weak('Bash', { command: 'gog gmail send --to a@b --subject x' }, 'sent')
-  weak('Bash', { command: 'agent-slack message send --channel general' }, 'sent')
-  weak('Bash', { command: 'git commit -m "x"' }, 'commit')
-  weak('Bash', { command: 'npm test' }, 'tests')
-  weak('Bash', { command: 'cd g && go test ./...' }, 'tests')
-  weak('Bash', { command: 'pytest -q' }, 'tests')
-  weak('Write', { file_path: '/g/notes/readme.md' }, 'doc-written', 'File created successfully at: /g/notes/readme.md')
-  weak('Agent', { run_in_background: true, prompt: 'p' }, 'delegated')
-  weak('Task', { run_in_background: true }, 'delegated')
-  weak('Agent', { prompt: 'p' }, 'agent-done')
-  // A commit that also pushes is the push node.
-  weak('Bash', { command: 'git commit -m x && git push' }, 'push')
-  // A merge in the same command stays strong.
-  strong('Bash', { command: 'git merge feat && git push' }, 'merge')
-  // No signal.
-  expect(detectNode('Bash', { command: 'ls -la' })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git status' })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git merge-base a b' })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'gog gmail list' })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'npm install' })).toBeUndefined()
-  expect(detectNode('Write', { file_path: '/g/src/a.ts' })).toBeUndefined()
-  expect(detectNode('Write', { file_path: '/g/notes/readme.md' }, 'The file /g/notes/readme.md has been updated')).toBeUndefined()
-  expect(detectNode('Edit', { file_path: '/g/notes/readme.md' })).toBeUndefined()
-  expect(detectNode('TodoWrite', { todos: [{ status: 'completed' }, { status: 'in_progress' }] })).toBeUndefined()
-  expect(detectNode('TodoWrite', { todos: [] })).toBeUndefined()
-  expect(detectNode('Agent', { prompt: 'p' })).toEqual({ kind: 'agent-done', strength: 'weak' })
-  expect(detectNode('Agent', { run_in_background: false })).toEqual({ kind: 'agent-done', strength: 'weak' })
-})
-
-test('detectNode: ignores errors and subagents', () => {
-  expect(detectNode('Bash', { command: 'git push' }, { isError: true })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git push' }, { error: 'rejected' })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git push' }, { exitCode: 1 })).toBeUndefined()
-  expect(detectNode('Bash', { command: 'git push' }, { result: 'ok' })).toEqual({ kind: 'push', strength: 'weak' })
-})
-
-testZhLegacy('detectNode: ignores subagent tool calls in the hook', async ($, on) => {
-  const w = engine(on, { tokens: 190_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  const r = (await $.tool.call({ tool: 'Bash', command: 'git push', agentId: 'sub1' } as never)) as Out
-  expect(r.context).toBeUndefined()
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-})
-
-const gitMerge = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git merge feat' } as never) as Promise<Out>
-const gitTag = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git tag v1' } as never) as Promise<Out>
-const gitCommit = ($: Dollar) => $.tool.call({ tool: 'Bash', command: 'git commit -m x' } as never) as Promise<Out>
-
-testZh('node nudge: rides the tool result after git merge', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  const r = await gitMerge($)
-  const t = r.context?.join('\n') ?? ''
-  expect(t).toContain('[self-compact] 刚才的 git merge 像是一个节点（上下文 20%')
-  expectZhCriteria(t)
-  const row = w.log().find(l => l.result === 'node-nudge')
-  expect(row?.kind).toBe('merge')
-  expect(row?.pct).toBe(20)
-  // Delivered with the result, so the prompt carries nothing.
-  await userPrompt($, '继续')
-  expect(w.submits.at(-1)?.context?.join(' ') ?? '').not.toContain('刚才的')
-})
-
-test('node nudge: english text', async ($, on) => {
-  engine(on)
-  await start($)
-  await turnStart($, 't1')
-  const r = await gitMerge($)
-  const t = r.context?.join(' ') ?? ''
-  expect(t).toContain('[self-compact]')
-  expect(t).toContain('compact_now')
-  expect(t).toContain('20%')
-  expect(t).not.toMatch(NON_ASCII)
-})
-
-testZh('node nudge: once per turn', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  expect((await gitMerge($)).context?.join(' ')).toContain('刚才的')
-  expect((await gitTag($)).context).toBeUndefined()
-  expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(1)
-  // A new turn may nudge again.
-  await turnComplete($, 't1')
-  await turnStart($, 't2')
-  expect((await gitTag($)).context?.join(' ')).toContain('刚才的')
-})
-
-testZh('node nudge: silent below the gate', async ($, on) => {
-  const w = engine(on, { tokens: 120_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  expect((await gitMerge($)).context).toBeUndefined()
-  // Gate open (floor 150k) but a weak signal needs the node tier, 217k.
-  w.usage.tokens = 170_000
-  expect((await gitCommit($)).context).toBeUndefined()
-  // A strong one does not.
-  await turnComplete($, 't1')
-  await turnStart($, 't2')
-  expect((await gitMerge($)).context?.join(' ')).toContain('17%')
-  await turnComplete($, 't2')
-  await turnStart($, 't3')
-  w.usage.tokens = 220_000
-  expect((await gitCommit($)).context?.join(' ')).toContain('git commit')
-  expect(w.log().filter(l => l.result === 'node-nudge').length).toBe(2)
-})
-
-testZh('node nudge: push, pr and sent are weak and need the node tier', async ($, on) => {
-  const w = engine(on, { tokens: 170_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  for (const command of ['git push origin feat', 'gh pr create --fill', 'agent-slack message send --channel c']) {
-    expect((await $.tool.call({ tool: 'Bash', command } as never) as Out).context).toBeUndefined()
-  }
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-  await turnStart($, 't2')
-  w.usage.tokens = 220_000
-  expect(((await $.tool.call({ tool: 'Bash', command: 'git push origin feat' } as never)) as Out).context?.join(' ')).toContain('git push')
-})
-
-testZh('node nudge: silent while a request is queued', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await call($, HANDOFF)
-  expect((await gitMerge($)).context).toBeUndefined()
-  expect(w.log().some(l => l.result === 'node-nudge')).toBe(false)
-})
-
-testZh('self-check: submitted after a node turn without compact_now', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await turnComplete($, 't1')
-  expect(w.submits).toEqual([])
-  await w.clock.advance(1_499)
-  expect(w.submits).toEqual([])
-  await w.clock.advance(1)
-  expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('[self-compact 自检] 上一轮出现了节点信号（merge），上下文 20%')
-  expectZhCriteria(w.submits[0].text)
-  expect(w.submits[0].text).toContain('skip: <一句理由>')
-  expect(w.log().some(l => l.result === 'self-check' && l.kind === 'merge')).toBe(true)
-})
-
-testZh('self-check: not after a turn that already called compact_now', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await call($, HANDOFF)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(1) // the continuation, not a self-check
-  expect(w.submits[0].text).toContain('下一步：实现 Task 1')
-  expect(w.log().some(l => l.result === 'self-check')).toBe(false)
-})
-
-const SKIP_CASES: [string, string, string | undefined][] = [
-  ['skip: still comparing the diff line by line', 'reason', 'still comparing the diff line by line'],
-  ['skip', 'bare', undefined],
-  ['Skip：长文件刚读完', 'fullwidth colon', '长文件刚读完'],
-  ['skip: ' + 'x'.repeat(300), 'capped', 'x'.repeat(200)],
-  ['', 'empty answer', undefined],
-]
-for (const [answer, name, reason] of SKIP_CASES) {
-  testZh(`self-check: declined log reason (${name})`, async ($, on) => {
-    const w = engine(on)
-    await start($)
-    await turnStart($, 't1')
-    await gitMerge($)
-    await turnComplete($, 't1')
-    await w.clock.advance(1_500)
-    await turnStart($, 't2')
-    await turnComplete($, 't2', false, answer)
-    const row = w.log().at(-1)
-    expect(row?.result).toBe('self-check:declined')
-    expect(row?.reason).toBe(reason)
-  })
-}
-
-testZh('self-check: logs compacted and declined on the following turn', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  await turnStart($, 't2')
-  await turnComplete($, 't2', false, 'skip: just pushed a small fix, no phase boundary')
-  expect(w.log().at(-1)?.result).toBe('self-check:declined')
-  expect(w.log().at(-1)?.reason).toBe('just pushed a small fix, no phase boundary')
-  w.usage.tokens = 260_000
-  await turnStart($, 't3')
-  await gitMerge($)
-  await turnComplete($, 't3')
-  await w.clock.advance(1_500)
-  await turnStart($, 't4')
-  await call($, HANDOFF)
-  await turnComplete($, 't4')
-  expect(w.log().some(l => l.result === 'self-check:compacted')).toBe(true)
-})
-
-testZh('self-check: long context with no node and no compaction', async ($, on) => {
-  const w = engine(on, { tokens: 310_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  await bash($)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('[self-compact 自检]')
-  expect(w.submits[0].text).toContain('31%')
-  // Below nudgeStartPct, below the work-block start and no node: nothing.
-  const before = w.submits.length
-  w.usage.tokens = 150_000
-  await turnStart($, 't2')
-  await bash($)
-  await turnComplete($, 't2')
-  await w.clock.advance(5_000)
-  expect(w.submits.length).toBe(before)
-})
-
-test('endsWithQuestion: last paragraph outside fenced code, ? or fullwidth ?', () => {
-  expect(endsWithQuestion('Done.\n\nShall I merge it?')).toBe(true)
-  expect(endsWithQuestion('\u8981\u4e0d\u8981\u73b0\u5728\u5408\u5e76\uff1f')).toBe(true)
-  expect(endsWithQuestion('Why?\n\nDone, all green.')).toBe(false)
-  expect(endsWithQuestion('Done.\n\n```\nwhat is x?\n```')).toBe(false)
-  expect(endsWithQuestion('Is it ok?\n\n```sh\nls\n```\n')).toBe(true)
-  expect(endsWithQuestion('Done.\n\n```\nunclosed fence?')).toBe(false)
-  expect(endsWithQuestion('  \n')).toBe(false)
-})
-
-testZhLegacy('self-check: a turn ending with a question below the node tier is skipped, above it still asks', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  withProject(w, 87_000)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await turnComplete($, 't1', false, '要不要现在合并？')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(0)
-  // The skip leaves the step unspent: the next plain turn at the same level still asks.
-  await turnStart($, 't2')
-  await gitMerge($)
-  await turnComplete($, 't2', false, '合并完成。')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(1)
-  // Past the node tier a question does not suppress (completion summaries often end with one).
-  w.usage.tokens = 300_000
-  await turnStart($, 't3')
-  await gitMerge($)
-  await turnComplete($, 't3', false, '要不要现在合并？')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(2)
-})
-
-testZhLegacy('self-check: a running main-loop agent below the node tier skips; a subagent child, a finished agent or a failing list do not', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  withProject(w, 87_000)
-  await start($)
-  const turn = async (id: string) => {
-    await turnStart($, id)
-    await gitMerge($)
-    await turnComplete($, id)
-    await w.clock.advance(1_500)
-  }
-  w.agents.push({ id: 'a1', status: 'running' })
-  await turn('t1')
-  expect(w.submits.length).toBe(0)
-  w.agents[0].status = 'pending'
-  await turn('t2')
-  expect(w.submits.length).toBe(0)
-  // Only an agent the main loop spawned counts; a finished one does not.
-  w.agents[0] = { id: 'a2', status: 'running', parentId: 'a1' }
-  w.agents.push({ id: 'a3', status: 'completed' })
-  await turn('t3')
-  expect(w.submits.length).toBe(1)
-  // Past the node tier a running agent does not suppress.
-  w.agents.length = 0
-  w.agents.push({ id: 'a4', status: 'running' })
-  w.usage.tokens = 300_000
-  await turnStart($, 't4')
-  await turnComplete($, 't4', false, '不压')
-  await turn('t5')
-  expect(w.submits.length).toBe(2)
-})
-
-testZhLegacy('self-check: a work turn without a node signal asks', async ($, on) => {
-  // Work-block tier C(8) = 253k at P = 90k.
-  const w = engine(on, { tokens: 260_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  await bash($)
-  await bash($)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('上一轮做完了一整块工作')
-  expect(w.submits[0].text).toContain('26%')
-  // A single tool call is not a block of work.
-  const before = w.submits.length
-  w.usage.tokens = 190_000
-  await turnStart($, 't2')
-  await bash($)
-  await turnComplete($, 't2')
-  await w.clock.advance(5_000)
-  expect(w.submits.length).toBe(before)
-})
-
-testZh('self-check: skipped after AskUserQuestion', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-})
-
-testZh('self-check: skipped for an aborted turn and cancelled by a new turn', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await turnStart($, 't1')
-  await gitMerge($)
-  await turnComplete($, 't1', true)
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-  // A turn starts within the debounce: the check is cancelled.
-  await turnStart($, 't2')
-  await gitMerge($)
-  await turnComplete($, 't2')
-  await w.clock.advance(1_000)
-  await turnStart($, 't3')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-})
-
-testZh('self-check: rate-limited per kind and growth', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const turn = async (id: string, f: ($: Dollar) => Promise<Out>) => {
-    await turnStart($, id)
-    await f($)
-    await turnComplete($, id)
-    await w.clock.advance(1_500)
-  }
-  await turn('t1', gitMerge)
-  expect(w.submits.length).toBe(1)
-  // The check turn itself: Claude declines without tools; no second check follows.
-  await turnStart($, 't2')
-  await turnComplete($, 't2', false, 'skip: rate-limit case')
-  await w.clock.advance(5_000)
-  expect(w.submits.length).toBe(1)
-  // Same kind, same size: rate-limited.
-  await turn('t3', gitMerge)
-  expect(w.submits.length).toBe(1)
-  // Another kind is not.
-  await turn('t4', gitTag)
-  expect(w.submits.length).toBe(2)
-  // Same kind after 5 points of growth.
-  w.usage.tokens = 249_000
-  await turn('t5', gitMerge)
-  expect(w.submits.length).toBe(2)
-  w.usage.tokens = 250_000
-  await turn('t6', gitMerge)
-  expect(w.submits.length).toBe(3)
-  // Never twice in a row without tool activity.
-  await turnStart($, 't7')
-  await turnComplete($, 't7')
-  await w.clock.advance(5_000)
-  expect(w.submits.length).toBe(3)
-})
-
-test('self-check: disabled by turnEndCheck=false', { options: { language: 'zh', turnEndCheck: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 310_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  const r = await gitMerge($)
-  expect(r.context?.join(' ')).toContain('刚才的') // the nudge still works
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-})
-
-testZhLegacy('topic switch: hint added as soon as the gate opens', async ($, on) => {
-  const w = engine(on, { tokens: 140_000, window: 1_000_000 })
-  await start($)
-  await userPrompt($, '换个需求')
-  expect(w.submits.at(-1)?.context).toBeUndefined()
-  w.usage.tokens = 150_000
-  await userPrompt($, '换个需求')
-  const tsw = w.submits.at(-1)?.context?.join('\n') ?? ''
-  expect(tsw).toContain('[self-compact] 上下文 15%')
-  expectZhCriteria(tsw)
-  expect(tsw).toContain('新工作块')
-  // Slash commands and non-human prompts get none.
-  await $.prompt.submit({ text: '/help', command: { name: 'help' }, origin: { kind: 'composer' }, wait: false } as never)
-  expect(w.submits.at(-1)?.context).toBeUndefined()
-  await $.prompt.submit({ text: 'bg done', origin: { kind: 'task-notification' }, wait: false } as never)
-  expect(w.submits.at(-1)?.context).toBeUndefined()
-})
-
-testZh('topic switch: none while a request is queued', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await call($, HANDOFF)
-  await userPrompt($, '换个需求')
-  expect(w.submits.at(-1)?.context).toBeUndefined()
-})
-
-test('autoNodes=false: no node nudge, no self-check, no topic hint', { options: { language: 'zh', autoNodes: false } }, async ($, on) => {
-  const w = engine(on, { tokens: 310_000, window: 1_000_000 })
-  await start($)
-  await turnStart($, 't1')
-  expect((await gitMerge($)).context).toBeUndefined()
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits).toEqual([])
-  await userPrompt($, '换个需求')
-  expect(w.submits.at(-1)?.context).toBeUndefined()
-  expect(w.log().some(l => l.result === 'node-nudge' || l.result === 'self-check')).toBe(false)
-})
-
 testZh('continuation: always sent after a successful compaction', async ($, on) => {
   const w = await queued($, on)
   await w.clock.advance(1_500)
   expect(w.compactCalls.length).toBe(1)
   expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('下一步：实现 Task 1')
+  expect(w.submits[0]!.text).toContain('下一步：实现 Task 1')
   expect(w.log().at(-1)?.result).toBe('done')
 })
 
@@ -2552,54 +1174,6 @@ testZh('continuation: an empty next is refused', async ($, on) => {
   const r = await call($, { ...HANDOFF, next: '' })
   expect(r.deny).toContain('next')
   expect(w.handoffs()).toEqual([])
-})
-
-test('configFrom: autoNodes and turnEndCheck default on, accept booleans and strings', () => {
-  expect(configFrom(undefined).autoNodes).toBe(true)
-  expect(configFrom(undefined).turnEndCheck).toBe(true)
-  expect(configFrom({ autoNodes: false, turnEndCheck: 'false' })).toMatchObject({ autoNodes: false, turnEndCheck: false })
-  expect(configFrom({ autoNodes: '0' }).autoNodes).toBe(false)
-  expect(configFrom({ autoNodes: 'true' }).autoNodes).toBe(true)
-})
-
-test('tool description: tiers come from config', { options: { ...LEGACY, floorPct: 20 } }, async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const d = w.registered[0].description
-  expect(d).toContain('<200k (20%) denied')
-  expect(d).toContain('200k (20%)-217k (22%)')
-  expect(d).not.toContain('15%')
-  expect(d.length).toBeLessThanOrEqual(860)
-})
-
-test('tool description (zh): tiers come from config', { options: { language: 'zh', floorPct: 20, urgentK: 300 } }, async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const d = w.registered[0].description
-  expect(d).toContain('<200k（20%） 拒绝')
-  expect(d).toContain('>=300k（30%）')
-  expect(d).not.toContain('15%')
-  expect(d.length).toBeLessThanOrEqual(800)
-})
-
-test('nudge text: says the gate passed and compaction does not stop the task', async ($, on) => {
-  engine(on)
-  await start($)
-  await turnStart($, 't1')
-  const r = await gitMerge($)
-  const t = r.context?.join('\n') ?? ''
-  expectEnCriteria(t)
-  expect(t).toContain('does not stop or interrupt the task')
-})
-
-testZh('nudge text (zh): says the gate passed and compaction does not stop the task', async ($, on) => {
-  engine(on)
-  await start($)
-  await turnStart($, 't1')
-  const r = await gitMerge($)
-  const t = r.context?.join('\n') ?? ''
-  expectZhCriteria(t)
-  expect(t).toContain('压缩不会打断任务')
 })
 
 test('learnP: first sample seeds, then EWMA 0.3', () => {
@@ -2637,12 +1211,6 @@ test('pickP: session sample > project n>=3 > global n>=3 > baseline+25k', () => 
   expect(pickP({ byProject: {} }, '/b', undefined, 60_000)).toBe(85_000)
 })
 
-test('profile: corrupt json reads as empty', () => {
-  expect(parseProfile('{oops')).toEqual({ byProject: {} })
-  expect(parseProfile('[1]')).toEqual({ byProject: {} })
-  expect(parseProfile(undefined)).toEqual({ byProject: {} })
-})
-
 // saveProfile only touches env and fs; shim them over the engine fixture.
 const mod = (w: ReturnType<typeof engine>) =>
   ({
@@ -2676,83 +1244,6 @@ testZh('profile: unreadable file is left alone and never throws', async ($, on) 
   expect(w.files.get(`${ROOT}/profile.json`)).toBe('{keep')
 })
 
-// ---- adaptive thresholds wired in ----
-
-const withProject = (w: W, p: number, n = 3) =>
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: { '/': { p, n } } }))
-
-testZhLegacy('gate: P=87k denies 140k, accepts 150k', async ($, on) => {
-  const w = engine(on, { tokens: 140_000, window: 1_000_000 })
-  withProject(w, 87_000)
-  await start($)
-  const denied = await call($, HANDOFF)
-  expect(denied.deny).toContain('147k')
-  w.usage.tokens = 150_000
-  expect(String((await call($, HANDOFF)).result)).toContain('已排队')
-})
-
-testZhLegacy('self-check: work turn below C(8) is quiet, above fires', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  withProject(w, 87_000)
-  await start($)
-  await turnStart($, 't1')
-  await bash($)
-  await bash($)
-  await turnComplete($, 't1')
-  await w.clock.advance(5_000)
-  expect(w.submits.length).toBe(0)
-  w.usage.tokens = 255_000
-  await turnStart($, 't2')
-  await bash($)
-  await bash($)
-  await turnComplete($, 't2')
-  await w.clock.advance(1_500)
-  expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('上一轮做完了一整块工作')
-})
-
-testZhLegacy('self-check: weak node needs C(10), strong needs floor', async ($, on) => {
-  const w = engine(on, { tokens: 200_000, window: 1_000_000 })
-  withProject(w, 87_000)
-  await start($)
-  const turn = async (id: string, f: ($: Dollar) => Promise<Out>) => {
-    await turnStart($, id)
-    await f($)
-    await turnComplete($, id)
-    await w.clock.advance(1_500)
-  }
-  await turn('t1', gitCommit)
-  expect(w.submits.length).toBe(0)
-  await turn('t2', gitMerge)
-  expect(w.submits.length).toBe(1)
-  await turnStart($, 't3')
-  await turnComplete($, 't3', false, '不压')
-  w.usage.tokens = 215_000
-  await turn('t4', gitCommit)
-  expect(w.submits.length).toBe(2)
-})
-
-testZhLegacy('nudge: starts at C(10), urgent at 350k', async ($, on) => {
-  const w = engine(on)
-  withProject(w, 87_000)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 212_000)
-  expect(await ctxOf($)).toBe('')
-  await modelStep($, w, 214_000)
-  expect(await ctxOf($)).toContain('compact_now')
-  await modelStep($, w, 350_000)
-  expect(await ctxOf($)).toContain('下一个安全步骤')
-})
-
-test('nudgeLevel: absolute tiers and step', () => {
-  const t = thresholds(87_000, 1_000_000, LEGACY_CFG)
-  expect(nudgeLevel(212_000, undefined, t, 50_000)).toBe('none')
-  expect(nudgeLevel(214_000, undefined, t, 50_000)).toBe('soft')
-  expect(nudgeLevel(250_000, 214_000, t, 50_000)).toBe('none')
-  expect(nudgeLevel(350_000, 214_000, t, 50_000)).toBe('urgent')
-})
-
 testZh('pSample: first main step after compaction is logged and learned', async ($, on) => {
   const w = engine(on)
   await start($)
@@ -2766,10 +1257,9 @@ testZh('pSample: first main step after compaction is logged and learned', async 
   const saved = JSON.parse(w.files.get(`${ROOT}/profile.json`) as string)
   expect(saved.global).toEqual({ p: 80_000, n: 1 })
   expect(saved.byProject['/']).toEqual({ p: 80_000, n: 1 })
-  // Learned once: later steps add nothing, and the tool description is invalidated once.
+  // Learned once: later steps add nothing.
   await modelStep($, w, 90_000)
   expect(w.log().filter(l => l.result === 'p-sample').length).toBe(1)
-  expect(w.invalidated).toEqual(['tool.describe'])
 })
 
 testZh('pSample: zero-usage and subagent steps ignored', async ($, on) => {
@@ -2784,47 +1274,17 @@ testZh('pSample: zero-usage and subagent steps ignored', async ($, on) => {
   expect(w.log().filter(l => l.result === 'p-sample').length).toBe(1)
 })
 
-testZhLegacy('heavy harness note fires once', async ($, on) => {
-  const w = engine(on)
-  withProject(w, 200_000)
-  await start($)
-  await modelStep($, w, 65_000)
-  await modelStep($, w, 100_000)
-  const first = await ctxOf($)
-  expect(first).toContain('压缩后上下文仍有 200k')
-  await modelStep($, w, 110_000)
-  expect(await ctxOf($)).toBe('')
-})
-
-test('tool description: shows absolute tiers for the current P', { options: LEGACY }, async ($, on) => {
-  const w = engine(on)
-  withProject(w, 87_000)
-  await start($)
-  const d = w.registered[0].description
-  expect(d).toContain('147k (15%)')
-  expect(d).toContain('213k (21%)')
-  expect(d).toContain('350k (35%)')
-})
-
-test('tool description: urgent caps at the auto-compact limit, percent of that limit', async ($, on) => {
-  const w = engine(on, { window: 1_000_000, breakdown: { maxTokens: 200_000 } } as never)
-  withProject(w, 87_000)
-  await start($)
-  await modelStep($, w, 65_000)
-  expect((await describeTool($)).description).toContain('160k (80%)')
-})
-
 test('queue: percent is of autoCompactWindow, as /context shows it, when below the model window', async ($, on) => {
   const w = await queued($, on, { tokens: 257_000, window: 1_000_000, breakdown: { maxTokens: 500_000 } } as never)
   expect(w.log().find(l => l.result === 'queued')).toMatchObject({ pct: 51.4 })
 })
 
 testZh('tool: below floor on a 400k compaction window, percents are of 400k', async ($, on) => {
-  const w = engine(on, { tokens: 125_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
+  const w = engine(on, { tokens: 110_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
   await start($)
   const r = await call($, HANDOFF)
-  expect(r.deny).toContain('31.3%')
-  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 31.3 })
+  expect(r.deny).toContain('27.5%')
+  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 27.5 })
 })
 
 test('configFrom: deprecated keys logged once at start', { options: { minSavingK: 40, urgentPct: 30 } }, async ($, on) => {
@@ -2832,13 +1292,7 @@ test('configFrom: deprecated keys logged once at start', { options: { minSavingK
   await start($)
   const rows = w.log().filter(l => l.result === 'deprecated')
   expect(rows.length).toBe(1)
-  expect(rows[0].reason).toContain("minSavingK")
-})
-
-test('configFrom: urgentK and compactCostK are clamped positive', () => {
-  expect(configFrom({ urgentK: -5, compactCostK: 0 }).urgentK).toBe(50)
-  expect(configFrom({ urgentK: -5, compactCostK: 0 }).compactCostK).toBe(1)
-  expect(configFrom({ urgentK: 300 }).urgentK).toBe(300)
+  expect(rows[0]!.reason).toContain("minSavingK")
 })
 
 test('parseProfile: entries with non-finite p or n read as absent', () => {
@@ -2851,197 +1305,6 @@ test('parseProfile: a __proto__ project key does not touch the prototype', () =>
   expect(Object.getPrototypeOf(p.byProject)).toBe(Object.prototype)
   expect((p.byProject as { p?: number }).p).toBeUndefined()
   expect(p.byProject['/b']).toEqual({ p: 80_000, n: 3 })
-})
-
-test('session.start: a throwing usage read still registers compact_now and calls next', async ($, on) => {
-  const w = engine(on)
-  w.fail.usage = true
-  const r = (await start($)) as { cwd?: string }
-  expect(w.registered.length).toBe(1)
-  expect(r.cwd).toBe('/')
-})
-
-
-const describeTool = ($: Dollar) =>
-  $.tool.describe({ tool: TOOL_FULL, description: 'engine text', provider: { plugin: 'self-compact', tier: 'user' } } as never) as Promise<{ description: string; breakPromptCache?: boolean }>
-
-test('tool.describe: answers with tiers for the current P and does not break the prompt cache', { options: LEGACY }, async ($, on) => {
-  const w = engine(on)
-  withProject(w, 87_000)
-  await start($)
-  expect((await describeTool($)).description).toContain('147k (15%)')
-  await modelStep($, w, 65_000)
-  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
-  await modelStep($, w, 60_000)
-  const r = await describeTool($)
-  expect(r.description).toContain('leaves ~60k')
-  expect(r.description).not.toContain('147k (15%)')
-  expect(r.breakPromptCache).toBeUndefined()
-  expect(w.log().filter(l => l.result === 'tool-describe').map(l => (l as { p?: number }).p)).toEqual([87_000, 60_000])
-  expect(w.registered.length).toBe(1)
-})
-
-test('tool.describe: other tools pass through untouched', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const r = (await $.tool.describe({ tool: 'Bash', description: 'engine text', provider: { plugin: 'engine', tier: 'core' } } as never)) as { description: string }
-  expect(r.description).toBe('engine text')
-})
-
-test('learnSample: invalidates the cached tool description', async ($, on) => {
-  const w = engine(on)
-  const { invalidated } = w
-  await start($)
-  await modelStep($, w, 65_000)
-  expect(invalidated).toEqual([])
-  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
-  await modelStep($, w, 80_000)
-  expect(invalidated).toEqual(['tool.describe'])
-})
-
-// Sample 80k with urgentK 50: every tier is raised to P + 25k = 105k, and c(8) = (10*cost + 8*80k)/7 >= 50k, so the harness note is due.
-// A nudge cannot fire on the sample step itself (tiers >= P + 25k > sample), so the note is the same-step output observed.
-test('learnSample: a throwing ui.invalidate does not stop the rest of the step', { options: { urgentK: 50 } }, async ($, on) => {
-  const w = engine(on)
-  w.fail.invalidate = true
-  await start($)
-  await modelStep($, w, 65_000)
-  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
-  await modelStep($, w, 80_000)
-  expect(w.log().some(l => l.result === 'p-sample')).toBe(true)
-  expect(w.invalidated).toEqual([])
-  expect(await ctxOf($)).toMatch(/is still \d+k/)
-})
-
-// ---- percents match /context (compaction window) ----
-
-const W400 = { tokens: 150_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never
-/** The description's floor tier as /context would show it on a 400k compaction window. */
-const floorText400 = () => {
-  const t = thresholds(87_000, 1_000_000, DEFAULTS, 400_000)
-  return { k: `${Math.round(t.floor / 1000)}k`, pct: Math.round((t.floor / 400_000) * 100) }
-}
-
-test('first description: tiers are percents of the compaction window read at session start', async ($, on) => {
-  const w = engine(on, W400)
-  withProject(w, 87_000)
-  await start($)
-  const f = floorText400()
-  const d = w.registered[0].description
-  expect(d).toContain(`${f.k} (${f.pct}%)`)
-  expect(d).not.toContain('147k (15%)')
-  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
-})
-
-test('first description: usage unavailable at start falls back to the window profile.json saved for this model', async ($, on) => {
-  const w = engine(on, W400)
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: { '/': { p: 87_000, n: 3 } }, models: { 'opus-x': { window: 1_000_000, limit: 400_000 } } }))
-  w.fail.usage = true
-  await start($)
-  const f = floorText400()
-  expect(w.registered[0].description).toContain(`${f.k} (${f.pct}%)`)
-  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
-  // Another model has no entry: the reference window.
-  const w2 = w.registered.length
-  expect(w2).toBe(1)
-})
-
-test('first description: no reading and no saved window use the reference window', { options: LEGACY }, async ($, on) => {
-  const w = engine(on, W400)
-  withProject(w, 87_000)
-  w.fail.usage = true
-  await start($)
-  expect(w.registered[0].description).toContain('147k (15%)')
-})
-
-test('window profile: the last seen window and limit are saved per model id', async ($, on) => {
-  const w = engine(on, W400)
-  await start($)
-  const saved = () => JSON.parse(w.files.get(`${ROOT}/profile.json`) as string) as { models?: Record<string, { window: number; limit: number }> }
-  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 } })
-  w.model.id = 'other'
-  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 200_000 }
-  await modelStep($, w, 65_000)
-  expect(saved().models).toEqual({ 'opus-x': { window: 1_000_000, limit: 400_000 }, other: { window: 1_000_000, limit: 200_000 } })
-})
-
-test('parseProfile: a malformed models key is dropped, a valid entry kept', () => {
-  expect(parseProfile(JSON.stringify({ byProject: {}, models: 'x' })).models).toBeUndefined()
-  expect(parseProfile(JSON.stringify({ byProject: {}, models: { a: { window: -1, limit: 5 }, b: { window: 1e6, limit: 'x' }, c: { window: 1e6, limit: 4e5 } } })).models).toEqual({ c: { window: 1e6, limit: 4e5 } })
-  expect(parseProfile(JSON.stringify({ byProject: {}, models: [1] })).models).toBeUndefined()
-})
-
-test('a step that reads a different limit invalidates the description once', async ($, on) => {
-  const w = engine(on)
-  withProject(w, 87_000)
-  await start($)
-  await modelStep($, w, 65_000)
-  expect(w.invalidated).toEqual([])
-  ;(w.usage as { breakdown?: unknown }).breakdown = { maxTokens: 400_000 }
-  await modelStep($, w, 66_000)
-  await modelStep($, w, 67_000)
-  expect(w.invalidated).toEqual(['tool.describe'])
-  const f = floorText400()
-  expect((await describeTool($)).description).toContain(`${f.k} (${f.pct}%)`)
-  // Once rendered against the new limit, the same reading invalidates nothing more.
-  await modelStep($, w, 68_000)
-  expect(w.invalidated).toEqual(['tool.describe'])
-})
-
-test('percents everywhere are tokens over the compaction window', async ($, on) => {
-  const w = engine(on, { tokens: 100_000, window: 1_000_000, breakdown: { maxTokens: 400_000 } } as never)
-  await start($)
-  const r = await call($, HANDOFF)
-  expect(r.deny).toContain('25%')
-  expect(w.log().at(-1)).toMatchObject({ result: 'denied:gate', pct: 25 })
-})
-
-test('tool.describe: never reads usage, so a breakdown cannot re-enter it', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const before = w.usageCalls.length
-  await describeTool($)
-  expect(w.usageCalls.length).toBe(before)
-})
-
-test('tool.describe: logs only when P changes', async ($, on) => {
-  const w = engine(on)
-  withProject(w, 87_000)
-  await start($)
-  await describeTool($)
-  await describeTool($)
-  await describeTool($)
-  const rows = () => w.log().filter(l => l.result === 'tool-describe')
-  expect(rows().length).toBe(1)
-  await modelStep($, w, 65_000)
-  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 's', toolUses: [] }] } as never)
-  await modelStep($, w, 60_000)
-  await describeTool($)
-  await describeTool($)
-  expect(rows().map(l => (l as { p?: number }).p)).toEqual([87_000, 60_000])
-})
-
-test('tool.describe: re-entrant describe passes through unchanged', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  // Rendering schemas inside describe fires describe again; stop after one nested call.
-  let depth = 0
-  w.describeHook.run = async () => {
-    if (depth++ < 3) await describeTool($)
-  }
-  const r = await describeTool($)
-  expect(r.description).toContain('compact')
-  expect(w.log().filter(l => l.result === 'tool-describe').length).toBe(1)
-})
-
-test('tool.describe: uses the window the last step read', async ($, on) => {
-  const w = engine(on, { tokens: 20_000, window: 100_000 })
-  await start($)
-  const ref = (await describeTool($)).description
-  await modelStep($, w, 20_000)
-  const small = (await describeTool($)).description
-  expect(small).not.toBe(ref)
-  expect(small).toContain('%')
 })
 
 // ---- language rules ----
@@ -3179,8 +1442,8 @@ test('compact_now: schema requires language and describes it in both languages',
   await start($)
   const schema = (w.registered[0] as unknown as { inputSchema: { required: string[]; properties: Record<string, { description: string; properties?: object }> } }).inputSchema
   expect(schema.required).toContain('language')
-  expect(schema.properties.language.description).toBe(STRINGS.en.language)
-  expect(Object.keys(schema.properties.language.properties ?? {})).toEqual(['chat', 'outputs'])
+  expect(schema.properties.language!.description).toBe(STRINGS.en.language)
+  expect(Object.keys(schema.properties.language!.properties ?? {})).toEqual(['chat', 'outputs'])
   expect(STRINGS.zh.language).not.toBe(STRINGS.en.language)
 })
 
@@ -3212,12 +1475,12 @@ test('language: handoff file, instructions and resume line carry the rules', asy
   expect(file.indexOf('## Language rules')).toBeLessThan(file.indexOf('## Objective'))
   expect(w.compactCalls[0]).toContain(`write the summary in ${LANG.chat}`)
   expect(w.compactCalls[0]).toContain('personal spec: Chinese')
-  expect(w.submits[0].text.split('\n')[0]).toBe('Chat: Chinese, English terms/identifiers OK | code/commit/PR: English | personal spec: Chinese')
+  expect(w.submits[0]!.text.split('\n')[0]).toBe('Chat: Chinese, English terms/identifiers OK | code/commit/PR: English | personal spec: Chinese')
 })
 
 test('language: the resume line is Chinese under language=zh', { options: { language: 'zh' } }, async ($, on) => {
   const w = await compacted($, on, LANG_ZH)
-  expect(w.submits[0].text.split('\n')[0]).toBe('对话：中文，可夹英文术语｜代码/commit/PR：英文｜personal spec：中文')
+  expect(w.submits[0]!.text.split('\n')[0]).toBe('对话：中文，可夹英文术语｜代码/commit/PR：英文｜personal spec：中文')
   expect(w.compactCalls[0]).toContain(`用「${LANG_ZH.chat}」写摘要`)
 })
 
@@ -3257,14 +1520,14 @@ test('language: a second compaction without language inherits the first rules', 
   const queuedLines = w.log().filter(l => l.result === 'queued')
   expect(queuedLines.map(l => (l as { langSource?: string }).langSource)).toEqual(['tool', 'inherited'])
   expect(w.compactCalls[1]).toContain('personal spec: Chinese')
-  expect(w.submits[1].text.split('\n')[0]).toContain('code/commit/PR: English')
+  expect(w.submits[1]!.text.split('\n')[0]).toContain('code/commit/PR: English')
   // A partial update changes only that sub-field.
   w.usage.tokens = 200_000
   await turnStart($, 't3')
   await call($, langHandoff({ chat: '', outputs: ['code: Rust'] }))
   await turnComplete($, 't3')
   await w.clock.advance(1_500)
-  expect(w.submits[2].text.split('\n')[0]).toBe('Chat: Chinese, English terms/identifiers OK | code: Rust')
+  expect(w.submits[2]!.text.split('\n')[0]).toBe('Chat: Chinese, English terms/identifiers OK | code: Rust')
 })
 
 test('language: rules do not leak into a new conversation', async ($, on) => {
@@ -3278,70 +1541,6 @@ test('language: rules do not leak into a new conversation', async ($, on) => {
   expect(w.log().filter(l => l.result === 'queued').map(l => (l as { langSource?: string }).langSource)).toEqual(['tool', 'detected'])
 })
 
-test('language: lang-drift is logged once when the first reply after compaction mismatches', async ($, on) => {
-  const w = await compacted($, on, LANG_ZH)
-  const drifts = () => w.log().filter(l => l.result === 'lang-drift')
-  await turnStart($, 't2')
-  // Tool-only turn: no text yet, keep waiting.
-  await turnComplete($, 't2', false, '')
-  expect(drifts().length).toBe(0)
-  await turnStart($, 't3')
-  await turnComplete($, 't3', false, 'Continuing with the next step now.')
-  expect(drifts().length).toBe(1)
-  expect(drifts()[0]).toMatchObject({ expected: 'zh', got: 'en', nth: 1 })
-  await turnStart($, 't4')
-  await turnComplete($, 't4', false, 'Another English reply.')
-  expect(drifts().length).toBe(1)
-})
-
-test('language: no lang-drift when the first reply matches the chat language', async ($, on) => {
-  const w = await compacted($, on, LANG_ZH)
-  await turnStart($, 't2')
-  await turnComplete($, 't2', false, '好的，继续做下一步。')
-  await turnStart($, 't3')
-  await turnComplete($, 't3', false, '继续，下一步是测试。')
-  await turnStart($, 't4')
-  await turnComplete($, 't4', false, '测试通过，准备收尾。')
-  // Three answers matched: the check is over.
-  await turnStart($, 't5')
-  await turnComplete($, 't5', false, 'English much later.')
-  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
-})
-
-test('language: drift in the second or third answer is logged once, with its index', async ($, on) => {
-  const w = await compacted($, on, LANG_ZH)
-  const drifts = () => w.log().filter(l => l.result === 'lang-drift')
-  await turnStart($, 't2')
-  await turnComplete($, 't2', false, '好的，继续做下一步。')
-  await turnStart($, 't3')
-  await turnComplete($, 't3', false, 'Reading the tool output: the build passed and the tests ran.')
-  expect(drifts().length).toBe(1)
-  expect(drifts()[0]).toMatchObject({ nth: 2 })
-  await turnStart($, 't4')
-  await turnComplete($, 't4', false, 'Still English.')
-  expect(drifts().length).toBe(1)
-})
-
-test('stripQuoted: fenced code, inline code, blockquotes and URLs are removed', () => {
-  expect(stripQuoted('中文\n```\nenglish words here\n```\n结束').replace(/\s/g, '')).toBe('中文结束')
-  expect(stripQuoted('中文\n~~~sh\nunclosed english').replace(/\s/g, '')).toBe('中文')
-  expect(stripQuoted('看 `someIdentifierName` 这里').replace(/\s/g, '')).toBe('看这里')
-  expect(stripQuoted('草稿如下\n> Hello team, here is the draft\n> second line\n请确认').replace(/\s/g, '')).toBe('草稿如下请确认')
-  expect(stripQuoted('见 https://example.com/a/b?c=d 说明').replace(/\s/g, '')).toBe('见说明')
-  expect(stripQuoted('plain English')).toBe('plain English')
-})
-
-test('language: Chinese around a quoted English draft is no drift', async ($, on) => {
-  const w = await compacted($, on, LANG_ZH)
-  await turnStart($, 't2')
-  const draft = '草稿在这里，请看：\n\n> Hi team, the release is ready and we plan to ship it on Friday afternoon.\n\n```\nWe will ship the release on Friday afternoon after the final review.\n```\n\n确认后我再发。'
-  await turnComplete($, 't2', false, draft)
-  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(0)
-  await turnStart($, 't3')
-  await turnComplete($, 't3', false, 'Now plain English narration.')
-  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(1)
-})
-
 test('language: the rule line rides the first 3 text tool results after a compaction', async ($, on) => {
   const w = await compacted($, on, LANG_ZH)
   await turnStart($, 't2')
@@ -3350,945 +1549,400 @@ test('language: the rule line rides the first 3 text tool results after a compac
   expect(await ctxOf($)).not.toContain('Language rules still apply')
 })
 
-test('language: an English chat with an English reply is no drift; a Chinese reply is', async ($, on) => {
-  const w = await compacted($, on, { chat: 'English', outputs: [] })
-  await turnStart($, 't2')
-  await turnComplete($, 't2', false, '好的，继续做下一步。')
-  expect(w.log().filter(l => l.result === 'lang-drift').length).toBe(1)
+// ---- options and lines ----
+
+test('configFrom: defaults, strings, booleans and floors', () => {
+  expect(configFrom(undefined)).toEqual(DEFAULTS)
+  expect(configFrom({ quietAfterMin: 0, quietGainK: '50', steerGainK: null })).toMatchObject({ quietAfterMin: 1, quietGainK: 50, steerGainK: 130 })
+  expect(configFrom({ silentCompact: 'false', enabled: false })).toMatchObject({ silentCompact: false, enabled: false })
 })
 
-// ---- skill working set (S2) ----
-
-const SKS = '/home/u/.claude/skills'
-const ALL_ROOTS = () => true
-const track = (m: Map<string, SkillUse>, tool: string, input: unknown, n: number) => trackSkillCall(m, tool, input, n, ALL_ROOTS)
-const mkSkill = (name: string, lastUse: number, refs: string[] = []): SkillUse => ({ name, short: name.slice(name.lastIndexOf(':') + 1), lastUse, refs })
-
-test('trackSkillCall: a Skill call records the name and request; the short name is the part after the last colon', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'plug:voice' }, 7)
-  expect(m.get('plug:voice')).toEqual({ name: 'plug:voice', short: 'voice', lastUse: 7, refs: [] })
-  track(m, 'Skill', { skill: 'plug:voice' }, 12)
-  expect(m.get('plug:voice')?.lastUse).toBe(12)
-  track(m, 'Skill', { input: { skill: 'plain' } }, 13)
-  expect(m.get('plain')?.short).toBe('plain')
-  track(m, 'Skill', { skill: '  ' }, 14)
-  expect(m.size).toBe(2)
+test('deprecatedKeys: every option removed in 0.16.0 is ignored and listed', () => {
+  for (const key of ['floorCalls', 'urgentK', 'idleCompact', 'idleCompactAfterMin', 'autoNodes', 'exitCompact', 'minSavingK'] as const) expect(DEPRECATED_KEYS).toContain(key)
+  expect(deprecatedKeys({ floorCalls: 40, quietGainK: 70 })).toEqual(['floorCalls'])
 })
 
-test('trackSkillCall: a Read under /skills/<short>/ adds a ref and counts as use; SKILL.md is use, not a ref', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'plug:voice' }, 1)
-  track(m, 'Read', { file_path: `${SKS}/voice/references/voice.md` }, 5)
-  expect(m.get('plug:voice')).toMatchObject({ lastUse: 5, refs: [`${SKS}/voice/references/voice.md`] })
-  track(m, 'Read', { file_path: `${SKS}/voice/SKILL.md` }, 9)
-  expect(m.get('plug:voice')).toMatchObject({ lastUse: 9, refs: [`${SKS}/voice/references/voice.md`] })
-  // Edit/Write/Grep/Glob paths count too; another skill's dir does not.
-  track(m, 'Edit', { file_path: `${SKS}/voice/scripts/run.py` }, 10)
-  track(m, 'Write', { file_path: `${SKS}/other/x.md` }, 11)
-  expect(m.get('plug:voice')?.lastUse).toBe(10)
-  expect(m.get('plug:voice')?.refs[0]).toBe(`${SKS}/voice/scripts/run.py`)
-  track(m, 'Grep', { pattern: 'x', path: `${SKS}/voice/references/g.md` }, 12)
-  expect(m.get('plug:voice')?.refs[0]).toBe(`${SKS}/voice/references/g.md`)
-  track(m, 'Glob', { pattern: `${SKS}/voice/references/*.md` }, 13)
-  expect(m.get('plug:voice')).toMatchObject({ lastUse: 13 })
-  expect(m.get('plug:voice')?.refs.some(r => r.includes('*'))).toBe(false)
+test('linesFor: gains over P, capped at 0.8 x limit, never below P + 25k', () => {
+  expect(linesFor(90_000, 1_000_000, DEFAULTS)).toEqual({ floor: 125_000, quiet: 160_000, steer: 220_000 })
+  expect(linesFor(90_000, 200_000, DEFAULTS)).toEqual({ floor: 125_000, quiet: 160_000, steer: 160_000 })
+  expect(linesFor(150_000, 200_000, DEFAULTS)).toEqual({ floor: 175_000, quiet: 175_000, steer: 175_000 })
+  expect(linesFor(90_000, 1_000_000, { ...DEFAULTS, quietGainK: 5 }).quiet).toBe(115_000)
 })
 
-test('trackSkillCall: a skill that was never loaded is not tracked from a path alone', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Read', { file_path: `${SKS}/voice/references/voice.md` }, 5)
-  expect(m.size).toBe(0)
+test('gate: opens at the line, denies below it and without usage', () => {
+  expect(gate({ tokens: 125_000, window: 1_000_000 }, 125_000, 'en')).toEqual({ ok: true, pct: 12.5 })
+  expect(gate({ tokens: 124_000, window: 1_000_000 }, 125_000, 'en')).toMatchObject({ ok: false, pct: 12.4, needPct: 12.5 })
+  expect(gate({}, 125_000, 'en').ok).toBe(false)
 })
 
-test('trackSkillCall: path-like tokens in a Bash command are detected', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'voice' }, 1)
-  track(m, 'Bash', { command: `cat "${SKS}/voice/references/a.md" | head -5 && ls ${SKS}/voice/` }, 6)
-  expect(m.get('voice')).toMatchObject({ lastUse: 6, refs: [`${SKS}/voice/references/a.md`] })
-  track(m, 'Bash', { command: 'echo /skills/voice-extra/x.md' }, 8)
-  expect(m.get('voice')?.lastUse).toBe(6)
+// ---- instructions for a compaction with no handoff ----
+
+test('lastAnswer: the last assistant text, the tail kept past the cap', () => {
+  expect(lastAnswer([{ role: 'assistant', text: 'a' }, { role: 'assistant', text: ' ' }, { role: 'user', text: 'u' }])).toBe('a')
+  expect(lastAnswer([{ role: 'user', text: 'u' }])).toBeUndefined()
+  const long = lastAnswer([{ role: 'assistant', text: 'HEAD' + 'x'.repeat(5_000) + 'A or B?' }]) as string
+  expect(long.endsWith('A or B?')).toBe(true)
+  expect(long).not.toContain('HEAD')
+  expect(long.length).toBe(LAST_ANSWER_CAP + '[...]\n'.length)
 })
 
-test('trackSkillCall: refs keep at most 8, newest first, deduplicated', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'voice' }, 1)
-  for (let i = 1; i <= 10; i++) track(m, 'Read', { file_path: `${SKS}/voice/r${i}.md` }, 1 + i)
-  const refs = m.get('voice')?.refs ?? []
-  expect(refs.length).toBe(8)
-  expect(refs[0]).toBe(`${SKS}/voice/r10.md`)
-  expect(refs.at(-1)).toBe(`${SKS}/voice/r3.md`)
-  track(m, 'Read', { file_path: `${SKS}/voice/r5.md` }, 20)
-  expect(m.get('voice')?.refs.slice(0, 2)).toEqual([`${SKS}/voice/r5.md`, `${SKS}/voice/r10.md`])
-  expect(m.get('voice')?.refs.length).toBe(8)
+test('buildAutoInstructions: asks for verbatim questions, drafts and jobs, and to say when nothing is left', () => {
+  const en = STRINGS.en.autoPreamble
+  for (const s of ['still unanswered, with all its options', 'unsent draft', 'background job with its id and how it reports back', 'nothing is left to do', 'do not invent']) expect(en).toContain(s)
+  const zh = STRINGS.zh.autoPreamble
+  for (const s of ['问题及其全部选项', '草稿全文', '后台任务，带 ID 和回报方式', '已经没有要做的事', '不要编造']) expect(zh).toContain(s)
+  expect(buildAutoInstructions('en', {})).toBe(en)
 })
 
-test('trackSkillCall: a path is normalized first; one that escapes or leaves the skill dir is not a ref', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'foo' }, 1)
-  track(m, 'Read', { file_path: '/x/skills/foo/../../etc/passwd' }, 2)
-  track(m, 'Read', { file_path: '/../skills/foo/r.md' }, 3)
-  track(m, 'Bash', { command: 'cat /x/skills/foo/../../../etc/passwd' }, 4)
-  expect(m.get('foo')).toMatchObject({ lastUse: 1, refs: [] })
-  track(m, 'Read', { file_path: '/x//skills/./foo/references/../a.md' }, 5)
-  expect(m.get('foo')).toMatchObject({ lastUse: 5, refs: ['/x/skills/foo/a.md'] })
-  track(m, 'Read', { file_path: '/x/skills/foo/../../skills/foo/b.md' }, 6)
-  expect(m.get('foo')?.refs).toEqual(['/x/skills/foo/b.md', '/x/skills/foo/a.md'])
+test('buildAutoInstructions: carries every part, trims oldest messages, then the request, then pending', () => {
+  const o = {
+    language: { chat: 'Chinese', outputs: ['code: English'] },
+    answer: 'Pick A or B?',
+    userMsgs: ['old words', 'new words'],
+    intent: 'ship the retro',
+    prev: { standing_orders: ['no push'], pending: ['agent A reports back'] },
+  }
+  const text = buildAutoInstructions('en', o)
+  for (const s of ['Chat: Chinese', 'code: English', 'Pick A or B?', 'old words', 'new words', 'ship the retro', '- no push', '- agent A reports back']) expect(text).toContain(s)
+  const big = buildAutoInstructions('en', { ...o, answer: 'q'.repeat(3_000), userMsgs: ['OLD' + 'x'.repeat(4_000), 'NEW'] })
+  expect(big.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(big).not.toContain('OLD')
+  expect(big).toContain('NEW')
+  expect(big).toContain('ship the retro')
+  const huge = buildAutoInstructions('en', { ...o, answer: 'q'.repeat(6_000), intent: 'INTENT' + 'i'.repeat(1_400) })
+  expect(huge.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP)
+  expect(huge).not.toContain('INTENT')
+  expect(huge).toContain('agent A reports back')
 })
 
-test('normalizePath: collapses ., .. and //, resolves ~ and relative paths, refuses escapes', () => {
-  expect(normalizePath('/a/./b//c/../d.md')).toBe('/a/b/d.md')
-  expect(normalizePath('/a/skills/foo/.')).toBe('/a/skills/foo/')
-  expect(normalizePath('/a/../..')).toBeUndefined()
-  expect(normalizePath('~/s/x.md', { home: '/home/u' })).toBe('/home/u/s/x.md')
-  expect(normalizePath('~/s/x.md')).toBeUndefined()
-  expect(normalizePath('s/x.md', { cwd: '/w/p' })).toBe('/w/p/s/x.md')
-  expect(normalizePath('../s/x.md', { cwd: '/w/p' })).toBe('/w/s/x.md')
-  expect(normalizePath('C:\\u\\s\\..\\x.md')).toBe('C:/u/x.md')
-})
-
-test('trackSkillCall: only a dir confirmed to hold SKILL.md counts; an unknown one is deferred, a refused one ignored', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'review' }, 1)
-  const p = '/x/skills/review/'
-  expect(trackSkillCall(m, 'Read', { file_path: `${p}a.md` }, 2, () => false)).toEqual([])
-  expect(m.get('review')).toMatchObject({ lastUse: 1, refs: [] })
-  const d = trackSkillCall(m, 'Read', { file_path: `${p}a.md` }, 3, () => undefined)
-  expect(d.map(x => x.prefix)).toEqual([p])
-  expect(m.get('review')).toMatchObject({ lastUse: 1, refs: [] })
-  d[0].apply()
-  expect(m.get('review')).toMatchObject({ lastUse: 3, refs: [`${p}a.md`] })
-  expect(trackSkillCall(m, 'Read', { file_path: `${p}b.md` }, 4, () => true)).toEqual([])
-  expect(m.get('review')?.refs).toEqual([`${p}b.md`, `${p}a.md`])
-})
-
-test('trackSkillCall: two skills sharing a short name: the plugin segment decides, else the latest loaded', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'a:foo' }, 1)
-  track(m, 'Skill', { skill: 'b:foo' }, 2)
-  track(m, 'Read', { file_path: '/cache/a/1.0/skills/foo/r1.md' }, 3)
-  track(m, 'Read', { file_path: '/cache/b/1.0/skills/foo/r2.md' }, 4)
-  expect(m.get('a:foo')?.refs).toEqual(['/cache/a/1.0/skills/foo/r1.md'])
-  expect(m.get('b:foo')?.refs).toEqual(['/cache/b/1.0/skills/foo/r2.md'])
-  track(m, 'Read', { file_path: '/home/u/skills/foo/r3.md' }, 5)
-  expect(m.get('b:foo')?.refs[0]).toBe('/home/u/skills/foo/r3.md')
-  expect(m.get('a:foo')?.refs).toEqual(['/cache/a/1.0/skills/foo/r1.md'])
-  track(m, 'Skill', { skill: 'a:foo' }, 6)
-  track(m, 'Read', { file_path: '/home/u/skills/foo/r4.md' }, 7)
-  expect(m.get('a:foo')?.refs[0]).toBe('/home/u/skills/foo/r4.md')
-})
-
-test('trackSkillCall: Bash tokens lose trailing punctuation and :line:col suffixes; relative and ~ paths resolve', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'voice' }, 1)
-  track(m, 'Bash', { command: `see ${SKS}/voice/a.md:12:3, and ${SKS}/voice/b.md. also ${SKS}/voice/c.md:7` }, 2)
-  expect(m.get('voice')?.refs).toEqual([`${SKS}/voice/c.md`, `${SKS}/voice/b.md`, `${SKS}/voice/a.md`])
-  trackSkillCall(m, 'Read', { file_path: '~/.claude/skills/voice/h.md' }, 3, ALL_ROOTS, { home: '/home/u' })
-  trackSkillCall(m, 'Read', { file_path: 'skills/voice/rel.md' }, 4, ALL_ROOTS, { cwd: '/home/u/.claude' })
-  expect(m.get('voice')?.refs.slice(0, 2)).toEqual([`${SKS}/voice/rel.md`, `${SKS}/voice/h.md`])
-})
-
-test('trackSkillCall: a Bash token ending in `/..` is not trimmed into a use of the skill dir', () => {
-  const m = new Map<string, SkillUse>()
-  track(m, 'Skill', { skill: 'voice' }, 1)
-  track(m, 'Bash', { command: `ls ${SKS}/voice/..` }, 9)
-  expect(m.get('voice')?.lastUse).toBe(1)
-})
-
-test('instructions: the hot-skill line names at most 8 skills and counts the rest', () => {
-  const names = Array.from({ length: 11 }, (_, i) => `s${i}`)
-  const out = buildInstructions(HANDOFF, [], '/h.md', 'en', undefined, names)
-  expect(out).toContain('s7')
-  expect(out).not.toContain('s8')
-  expect(out).toContain('+3 more')
-  expect(buildInstructions(HANDOFF, [], '/h.md', 'en', undefined, names.slice(0, 8))).not.toContain('more')
-  expect(buildInstructions(HANDOFF, [], '/h.md', 'zh', undefined, names)).toContain(STRINGS.zh.skillMore(3))
-})
-
-test('tierSkills: used within hotWindow is hot, older is nothing', () => {
-  const t = tierSkills([mkSkill('a', 80), mkSkill('b', 79), mkSkill('c', 10)], [], [], 100, 20, {})
-  expect(t.hot.map(s => s.name)).toEqual(['a'])
-  expect(t.done).toEqual([])
-})
-
-test('tierSkills: keep_skills makes a skill hot whatever its age, by name or short name', () => {
-  const t = tierSkills([mkSkill('plug:old', 1), mkSkill('c', 1)], ['old'], [], 100, 20, {})
-  expect(t.hot.map(s => s.name)).toEqual(['plug:old'])
-  expect(tierSkills([mkSkill('plug:old', 1)], ['plug:old'], [], 100, 20, {}).hot.length).toBe(1)
-})
-
-test('tierSkills: drop_skills is done, keep beats drop, and drop beats recent use', () => {
-  const t = tierSkills([mkSkill('a', 99), mkSkill('b', 99), mkSkill('c', 1)], ['b'], ['a', 'b', 'c'], 100, 20, {})
-  expect(t.hot.map(s => s.name)).toEqual(['b'])
-  expect(t.done.map(s => s.name)).toEqual(['a', 'c'])
-})
-
-test('tierSkills: a prior miss rate of 0.3 over at least 3 compactions makes a skill hot', () => {
-  const sk = [mkSkill('a', 1)]
-  const pri = (compactions: number, refMisses: number) => ({ a: { compactions, refMisses } })
-  expect(tierSkills(sk, [], [], 100, 20, pri(3, 1)).hot.length).toBe(1)
-  expect(tierSkills(sk, [], [], 100, 20, pri(10, 3)).hot.length).toBe(1)
-  expect(tierSkills(sk, [], [], 100, 20, pri(3, 0)).hot.length).toBe(0)
-  expect(tierSkills(sk, [], [], 100, 20, pri(10, 2)).hot.length).toBe(0)
-  // n gate: a perfect miss rate over fewer than 3 compactions is not enough.
-  expect(tierSkills(sk, [], [], 100, 20, pri(2, 2)).hot.length).toBe(0)
-})
-
-test('tierSkills: hot skills are ordered by recency', () => {
-  const t = tierSkills([mkSkill('a', 85), mkSkill('b', 95), mkSkill('c', 90)], [], [], 100, 20, {})
-  expect(t.hot.map(s => s.name)).toEqual(['b', 'c', 'a'])
-})
-
-const hotOf = (name: string, refs: { path: string; content?: string }[]) => ({ name, refs })
-
-test('renderSkillSection: small refs inline within the budget, big or unreadable ones are listed', () => {
-  const refs = [
-    { path: `${SKS}/voice/a.md`, content: 'A'.repeat(4_000) },
-    { path: `${SKS}/voice/b.md`, content: 'B'.repeat(12_000) },
-    { path: `${SKS}/voice/c.md` },
-  ]
-  const r = renderSkillSection([hotOf('voice', refs)], [], 'en', 2, 6)
-  expect(r?.text).toContain('Skill working set')
-  expect(r?.text).toContain('voice: still in use')
-  expect(r?.text).toContain('A'.repeat(4_000))
-  expect(r?.text).not.toContain('B')
-  expect(r?.text).toContain(`${SKS}/voice/b.md`)
-  expect(r?.text).toContain('re-read when needed')
-  expect(r?.text).toContain(`${SKS}/voice/c.md`)
-  expect(r?.inlined).toEqual([`${SKS}/voice/a.md`])
-  expect(r?.listed).toBe(2)
-  expect(r?.inlinedK).toBe(1)
-})
-
-test('renderSkillSection: the total budget caps inlining, in recency order across skills', () => {
-  const six = (n: string) => Array.from({ length: 3 }, (_, i) => ({ path: `${SKS}/${n}/r${i}.md`, content: `${n}${i}`.padEnd(6_000, '.') }))
-  const r = renderSkillSection([hotOf('a', six('a')), hotOf('b', six('b'))], [], 'en', 2, 6)
-  expect(r?.inlined).toEqual([`${SKS}/a/r0.md`, `${SKS}/a/r1.md`, `${SKS}/a/r2.md`, `${SKS}/b/r0.md`])
-  expect(r?.listed).toBe(2)
-  expect(r?.inlinedK).toBe(6)
-  // refInlineK 0 inlines nothing.
-  expect(renderSkillSection([hotOf('a', six('a'))], [], 'en', 0, 6)?.inlined).toEqual([])
-})
-
-test('renderSkillSection: a done skill gets one finished line; nothing hot or done gives no section', () => {
-  const r = renderSkillSection([], ['pdf'], 'en', 2, 6)
-  expect(r?.text).toContain('pdf')
-  expect(r?.text).toContain('finished')
-  expect(r?.text).toContain('no longer apply')
-  expect(renderSkillSection([], [], 'en', 2, 6)).toBeUndefined()
-  const zh = renderSkillSection([hotOf('voice', [])], ['pdf'], 'zh', 2, 6)
-  expect(zh?.text).toContain('skill 工作集')
-  expect(zh?.text).toContain('voice')
-  expect(zh?.text).toContain('已完成')
-})
-
-test('continuationText: the skill section follows next and precedes the standing orders', () => {
-  const base = { node: 'N', beforePct: 31, handoffPath: '/x/h.md', next: 'go', standing_orders: ['S1'], pending: [], language: LANG }
-  const out = continuationText({ ...base, skills: 'SKILL_SECTION' }, 'en')
-  expect(out.split('\n')[0]).toContain('Chat:')
-  expect(out.indexOf('Next step: go')).toBeLessThan(out.indexOf('SKILL_SECTION'))
-  expect(out.indexOf('SKILL_SECTION')).toBeLessThan(out.indexOf('S1'))
-  expect(continuationText(base, 'en')).not.toContain('SKILL_SECTION')
-})
-
-test('instructions: the hot skill line is present and survives heavy trimming', () => {
-  const h: Handoff = { ...HANDOFF, language: LANG, done: ['d'.repeat(20_000)], decisions: ['x'.repeat(9_000)], artifacts: ['y'.repeat(9_000)] }
-  const msgs = [1, 2, 3].map(i => `USER_${i} ` + 'u'.repeat(3_000))
-  const out = buildInstructions(h, msgs, '/x/handoff-1.md', 'en', 'I'.repeat(1_400), ['voice', 'plug:pdf'])
-  expect(out.length <= 8_000).toBe(true)
-  expect(out).toContain('voice, plug:pdf')
-  expect(out).toContain('step')
-  const zh = buildInstructions(h, msgs, '/x/handoff-1.md', 'zh', undefined, ['voice'])
-  expect(zh).toContain('voice')
-  expect(zh).toContain('工作集')
-  expect(buildInstructions(HANDOFF, [], '/x/h.md', 'en')).not.toContain('Skills in use')
-  expect(buildInstructions(HANDOFF, [], '/x/h.md', 'en', undefined, [])).not.toContain('Skills in use')
-})
-
-test('validateHandoff: keep_skills and drop_skills are optional, malformed ones are ignored', () => {
-  const ok = validateHandoff({ ...HANDOFF, keep_skills: [' voice ', ''], drop_skills: ['pdf'] })
-  expect(ok.ok && ok.h.keep_skills).toEqual(['voice'])
-  expect(ok.ok && ok.h.drop_skills).toEqual(['pdf'])
-  const none = validateHandoff(HANDOFF)
-  expect(none.ok && none.h.keep_skills).toBeUndefined()
-  for (const bad of ['voice', 7, null, [1, 2], { a: 1 }]) {
-    const v = validateHandoff({ ...HANDOFF, keep_skills: bad, drop_skills: bad })
-    expect(v.ok).toBe(true)
-    expect(v.ok && v.h.keep_skills).toBeUndefined()
-    expect(v.ok && v.h.drop_skills).toBeUndefined()
+test('steer line and tool description: compact by default, blockers go to pending', () => {
+  for (const s of [STRINGS.en.steer(30), STRINGS.en.description]) {
+    expect(s).toContain('before starting the next step')
+    expect(s).toContain('not reasons to wait: write them verbatim in pending')
+    expect(s).toContain('half-applied change')
+  }
+  for (const s of [STRINGS.zh.steer(30), STRINGS.zh.description]) {
+    expect(s).toContain('再开始下一步')
+    expect(s).toContain('都不是等待的理由：逐字写进 pending')
   }
 })
 
-test('configFrom: hotWindow, refInlineK and skillBudgetK default and validate', () => {
-  expect([DEFAULTS.hotWindow, DEFAULTS.refInlineK, DEFAULTS.skillBudgetK]).toEqual([20, 2, 6])
-  expect(configFrom({ hotWindow: 5, refInlineK: 1, skillBudgetK: 3 })).toMatchObject({ hotWindow: 5, refInlineK: 1, skillBudgetK: 3 })
-  expect(configFrom({ hotWindow: 'x', refInlineK: undefined, skillBudgetK: '' })).toMatchObject({ hotWindow: 20, refInlineK: 2, skillBudgetK: 6 })
-  expect(configFrom({ hotWindow: 0 }).hotWindow).toBe(1)
-  expect(configFrom({ refInlineK: -3, skillBudgetK: -1 })).toMatchObject({ refInlineK: 0, skillBudgetK: 0 })
-})
+// ---- silent compaction ----
+// P = 90k (baseline 65k + 25k): floor 125k, quiet 160k, steer 220k.
 
-test('compact_now: the schema describes keep_skills and drop_skills in both languages', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const schema = (w.registered[0] as unknown as { inputSchema: { required: string[]; properties: Record<string, { description: string; type: string }> } }).inputSchema
-  expect(schema.properties.keep_skills.description).toBe(STRINGS.en.keep_skills)
-  expect(schema.properties.drop_skills.description).toBe(STRINGS.en.drop_skills)
-  expect(schema.required).not.toContain('keep_skills')
-  expect(STRINGS.zh.keep_skills).not.toBe(STRINGS.en.keep_skills)
-  expect(STRINGS.zh.drop_skills).not.toBe(STRINGS.en.drop_skills)
-})
+const MIN = 60_000
 
-test('compact_now: the schema has an optional boolean cold_next, described in both languages', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  const schema = (w.registered[0] as unknown as { inputSchema: { required: string[]; properties: Record<string, { description: string; type: string }> } }).inputSchema
-  expect(schema.properties.cold_next.type).toBe('boolean')
-  expect(schema.properties.cold_next.description).toBe(STRINGS.en.cold_next)
-  expect(schema.required).not.toContain('cold_next')
-  expect(STRINGS.zh.cold_next).not.toBe(STRINGS.en.cold_next)
-})
-
-const skillCall = ($: Dollar, skill: string) => $.tool.call({ tool: 'Skill', skill } as never)
-const readFile = ($: Dollar, file_path: string, extra: Record<string, unknown> = {}) => $.tool.call({ tool: 'Read', file_path, ...extra } as never)
-
-/** Loads the skill `voice` with two refs (one small, one big), then compacts. */
-async function skillSession($: Dollar, on: On, handoff: Record<string, unknown> = langHandoff(), cfg?: { reqs?: number }) {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  w.files.set(`${SKS}/voice/references/small.md`, 'SMALL_REF_BODY')
-  w.files.set(`${SKS}/voice/references/big.md`, 'B'.repeat(9_000))
-  await start($)
+/** A session past its first request, so the baseline is 65k. */
+async function session($: Dollar, on: On, env: Record<string, string> = {}, isInteractive = true) {
+  const w = engine(on, { tokens: 65_000, window: 1_000_000 }, env)
+  await start($, isInteractive)
   await modelStep($, w, 65_000)
-  await skillCall($, 'plug:voice')
-  await readFile($, `${SKS}/voice/references/big.md`)
-  await readFile($, `${SKS}/voice/references/small.md`)
-  for (let i = 0; i < (cfg?.reqs ?? 0); i++) await modelStep($, w, 65_000)
-  await turnStart($, 't1')
-  await call($, handoff)
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
   return w
 }
 
-test('skills: the resume message carries the working set after the language line and next', async ($, on) => {
-  const w = await skillSession($, on)
-  const text = w.submits[0].text
-  expect(text.split('\n')[0]).toContain('Chat:')
-  const iNext = text.indexOf('Next step')
-  const iSkill = text.indexOf('Skill working set')
-  expect(iSkill).toBeGreaterThan(iNext)
-  expect(text).toContain('plug:voice: still in use')
-  expect(text).toContain('SMALL_REF_BODY')
-  expect(text).toContain(`${SKS}/voice/references/big.md`)
-  expect(text).not.toContain('BBBBBBBB')
-  expect(w.compactCalls[0]).toContain('plug:voice')
-  const done = w.log().find(l => l.result === 'done') as unknown as { skills: { hot: string[]; done: string[]; inlinedK: number; listed: number } }
-  expect(done.skills).toEqual({ hot: ['plug:voice'], done: [], inlinedK: 0, listed: 1 })
-})
-
-test('skills: no skills loaded means no section and no skills log field', async ($, on) => {
-  const w = await compacted($, on)
-  expect(w.submits[0].text).not.toContain('Skill working set')
-  expect(w.log().find(l => l.result === 'done')).not.toHaveProperty('skills')
-  expect(w.compactCalls[0]).not.toContain('Skills in use')
-})
-
-test('skills: keep_skills revives an old skill', async ($, on) => {
-  const w = await skillSession($, on, { ...langHandoff(), keep_skills: ['voice'] }, { reqs: 30 })
-  expect(w.submits[0].text).toContain('plug:voice: still in use')
-  expect(w.compactCalls[0]).toContain('plug:voice')
-})
-
-test('skills: drop_skills ends a skill with a finished line', async ($, on) => {
-  const w = await skillSession($, on, { ...langHandoff(), drop_skills: ['plug:voice'] })
-  expect(w.submits[0].text).toContain('plug:voice')
-  expect(w.submits[0].text).toContain('finished')
-  expect(w.submits[0].text).not.toContain('still in use')
-  expect(w.compactCalls[0]).not.toContain('Skills in use')
-})
-
-test('skills: an unused skill older than hotWindow is left out entirely', async ($, on) => {
-  const w = await skillSession($, on, langHandoff(), { reqs: 25 })
-  expect(w.submits[0].text).not.toContain('Skill working set')
-})
-
-test('skills: subagent calls are ignored and a new conversation clears the set', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await $.tool.call({ tool: 'Skill', skill: 'voice', agentId: 'sub1' } as never)
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits[0].text).not.toContain('Skill working set')
-  await skillCall($, 'voice')
-  await $.session.end({ sessionId: 'sess1' } as never)
-  await start($)
-  w.usage.tokens = 200_000
-  await call($, langHandoff())
-  await turnComplete($, 't2')
-  await w.clock.advance(1_500)
-  expect(w.submits.at(-1)?.text).not.toContain('Skill working set')
-})
-
-const profileSkills = (w: W) => (JSON.parse(w.files.get(`${ROOT}/profile.json`) ?? '{}') as { skills?: Record<string, { compactions: number; refMisses: number }> }).skills
-
-test('skills: a compaction counts per loaded skill in profile.json', async ($, on) => {
-  const w = await skillSession($, on)
-  expect(profileSkills(w)).toEqual({ 'plug:voice': { compactions: 1, refMisses: 0 } })
-})
-
-test('skills learning: a non-inlined ref read within 30 requests is a miss, an inlined one only a reread', async ($, on) => {
-  const w = await skillSession($, on)
-  for (let i = 0; i < 5; i++) await modelStep($, w, 65_000)
-  await readFile($, `${SKS}/voice/references/small.md`)
-  expect(w.log().filter(l => l.result === 'skill-ref-reread').length).toBe(1)
-  expect(w.log().filter(l => l.result === 'skill-ref-miss').length).toBe(0)
-  await readFile($, `${SKS}/voice/references/big.md`)
-  const miss = w.log().filter(l => l.result === 'skill-ref-miss')
-  expect(miss.length).toBe(1)
-  expect(miss[0]).toMatchObject({ skill: 'plug:voice', path: `${SKS}/voice/references/big.md` })
-  expect(profileSkills(w)?.['plug:voice']).toEqual({ compactions: 1, refMisses: 1 })
-  // The same ref again within the window is not a second miss.
-  await readFile($, `${SKS}/voice/references/big.md`)
-  expect(profileSkills(w)?.['plug:voice']?.refMisses).toBe(1)
-})
-
-test('skills learning: a read after 30 requests is neither a miss nor a reread', async ($, on) => {
-  const w = await skillSession($, on)
-  for (let i = 0; i < 31; i++) await modelStep($, w, 65_000)
-  await readFile($, `${SKS}/voice/references/big.md`)
-  await readFile($, `${SKS}/voice/references/small.md`)
-  expect(w.log().filter(l => l.result.startsWith('skill-ref')).length).toBe(0)
-  expect(profileSkills(w)?.['plug:voice']?.refMisses).toBe(0)
-})
-
-test('skills learning: a subagent read is not a miss', async ($, on) => {
-  const w = await skillSession($, on)
-  await readFile($, `${SKS}/voice/references/big.md`, { agentId: 'sub1' })
-  expect(w.log().filter(l => l.result.startsWith('skill-ref')).length).toBe(0)
-})
-
-test('skills: a prior miss rate from profile.json makes an idle skill hot at the next compaction', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, skills: { voice: { compactions: 4, refMisses: 2 } } }))
-  await start($)
-  await skillCall($, 'voice')
-  for (let i = 0; i < 30; i++) await modelStep($, w, 65_000)
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits[0].text).toContain('voice: still in use')
-  expect(profileSkills(w)?.voice).toEqual({ compactions: 5, refMisses: 2 })
-})
-
-test('skills: an unreadable ref is listed, not inlined', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  await start($)
-  await skillCall($, 'voice')
-  await readFile($, `${SKS}/voice/references/gone.md`)
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  const text = w.submits[0]?.text ?? ''
-  expect(text).toContain(`${SKS}/voice/references/gone.md`)
-  expect(text).toContain('re-read when needed')
-})
-
-test('skills: hotWindow comes from settings', { options: { hotWindow: 1 } }, async ($, on) => {
-  const w = await skillSession($, on, langHandoff(), { reqs: 3 })
-  expect(w.submits[0].text).not.toContain('Skill working set')
-})
-
-test('skills: refInlineK=0 lists every ref, skillBudgetK caps the total', { options: { refInlineK: 0 } }, async ($, on) => {
-  const w = await skillSession($, on)
-  expect(w.submits[0].text).toContain(`${SKS}/voice/references/small.md`)
-  expect(w.submits[0].text).not.toContain('SMALL_REF_BODY')
-})
-
-test('skills learning: an auto or manual compaction counts too, and every ref is a miss then', { options: { idleCompact: false } }, async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  w.files.set(`${SKS}/voice/references/small.md`, 'SMALL_REF_BODY')
-  await start($)
-  await skillCall($, 'voice')
-  await readFile($, `${SKS}/voice/references/small.md`)
-  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'x', toolUses: [] }] } as never)
-  expect(profileSkills(w)).toEqual({ voice: { compactions: 1, refMisses: 0 } })
-  await readFile($, `${SKS}/voice/references/small.md`)
-  expect(profileSkills(w)).toEqual({ voice: { compactions: 1, refMisses: 1 } })
-})
-
-// ---- skill working set: bounded reads, traversal, anchoring ----
-
-/** One loaded skill `voice` with the given ref files (path under the skill dir to text), compacted. */
-async function refSession($: Dollar, on: On, refs: Record<string, string>, setup?: (w: W) => void) {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  for (const [p, t] of Object.entries(refs)) w.files.set(`${SKS}/voice/${p}`, t)
-  setup?.(w)
-  await start($)
-  await skillCall($, 'voice')
-  for (const p of Object.keys(refs)) await readFile($, `${SKS}/voice/${p}`)
-  w.reads.length = 0
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  return w
+/** One main turn that ends at `tokens` of context. */
+async function turn($: Dollar, w: W, tokens: number, answer = 'done', isAborted = false) {
+  await turnStart($, 't')
+  w.usage.tokens = tokens
+  await modelStep($, w, tokens)
+  if (answer !== '') w.messages.push({ role: 'assistant', text: answer, toolUses: [] })
+  await turnComplete($, 't', isAborted, answer)
 }
 
-test('skills: a ref bigger than refInlineK is listed from its stat size and never read', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  w.files.set(`${SKS}/voice/big.md`, 'B'.repeat(9_000))
-  w.files.set(`${SKS}/voice/small.md`, 'SMALL_REF_BODY')
-  await start($)
-  await skillCall($, 'voice')
-  await readFile($, `${SKS}/voice/big.md`)
-  await readFile($, `${SKS}/voice/small.md`)
-  w.reads.length = 0
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.reads).toEqual([`${SKS}/voice/small.md`])
-  expect(w.submits[0].text).toContain(`${SKS}/voice/big.md`)
-  expect(w.submits[0].text).toContain('SMALL_REF_BODY')
-})
+const silentRows = (w: Pick<W, 'log'>) => w.log().filter(l => l.result.startsWith('silent'))
 
-test('skills: reads stop once the skill budget is spent; the rest are listed unread', async ($, on) => {
-  const refs = Object.fromEntries([1, 2, 3, 4].map(i => [`r${i}.md`, `R${i}`.padEnd(7_000, 'x')]))
-  const w = await refSession($, on, refs)
-  // Newest first: r4, r3, r2 fit 3 x 1.75k <= 6k; r1 would reach 7k.
-  expect(w.reads).toEqual([`${SKS}/voice/r4.md`, `${SKS}/voice/r3.md`, `${SKS}/voice/r2.md`])
-  expect(w.submits[0].text).toContain(`${SKS}/voice/r1.md`)
-  expect(w.submits[0].text).not.toContain('R1xx')
-})
-
-test('skills: a ref symlinked out of the skill dir is listed, not read', async ($, on) => {
-  const w = await refSession($, on, { 'ok.md': 'OK_BODY', 'evil.md': 'x' }, w => {
-    w.files.set('/etc/secret', 'SECRET_BODY')
-    w.links.set(`${SKS}/voice/evil.md`, '/etc/secret')
-  })
-  expect(w.reads).toEqual([`${SKS}/voice/ok.md`])
-  expect(w.submits[0].text).toContain(`${SKS}/voice/evil.md`)
-  expect(w.submits[0].text).not.toContain('SECRET_BODY')
-})
-
-test('skills: a symlinked skill dir still inlines its refs', async ($, on) => {
-  const w = await refSession($, on, { 'ok.md': 'OK_BODY' }, w => {
-    w.files.set('/repo/skills/voice/ok.md', 'OK_BODY')
-    w.files.set('/repo/skills/voice/SKILL.md', '# voice')
-    w.links.set(`${SKS}/voice`, '/repo/skills/voice')
-    w.links.set(`${SKS}/voice/ok.md`, '/repo/skills/voice/ok.md')
-  })
-  expect(w.submits[0].text).toContain('OK_BODY')
-})
-
-test('skills: a path that climbs out of the skill dir is neither tracked nor read', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  w.files.set('/etc/passwd', 'ROOT_BODY')
-  await start($)
-  await skillCall($, 'voice')
-  await readFile($, `${SKS}/voice/../../../../etc/passwd`)
-  await $.tool.call({ tool: 'Bash', command: `cat ${SKS}/voice/../../../../etc/passwd` } as never)
-  w.reads.length = 0
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.reads).not.toContain('/etc/passwd')
-  expect(w.submits[0].text).not.toContain('passwd')
-  expect(w.submits[0].text).not.toContain('ROOT_BODY')
-})
-
-test('skills: a skills/<short>/ dir without SKILL.md is not the skill', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${SKS}/voice/SKILL.md`, '# voice')
-  w.files.set('/other/skills/voice/notes.md', 'NOTES_BODY')
-  await start($)
-  await skillCall($, 'voice')
-  await readFile($, '/other/skills/voice/notes.md')
-  await readFile($, `${SKS}/voice/real.md`)
-  await turnStart($, 't1')
-  await call($, langHandoff())
-  await turnComplete($, 't1')
-  await w.clock.advance(1_500)
-  expect(w.submits[0].text).not.toContain('/other/skills/voice/notes.md')
-  expect(w.submits[0].text).not.toContain('NOTES_BODY')
-})
-
-test('skills: a Read written with ~ or ./ still counts against the tracked ref after a compaction', async ($, on) => {
-  const w = await refSession($, on, { 'big.md': 'B'.repeat(9_000) })
-  await readFile($, '~/.claude/skills/voice/big.md')
-  expect(w.log().filter(l => l.result === 'skill-ref-miss').length).toBe(1)
-})
-
-test('skills: a ref linked into another skills/<short>/ dir is listed, not read', async ($, on) => {
-  const w = await refSession($, on, { 'evil.md': 'x' }, w => {
-    w.files.set('/other/skills/voice/x.md', 'OTHER_BODY')
-    w.links.set(`${SKS}/voice/evil.md`, '/other/skills/voice/x.md')
-  })
-  expect(w.reads).toEqual([])
-  expect(w.submits[0].text).not.toContain('OTHER_BODY')
-  expect(w.submits[0].text).toContain(`${SKS}/voice/evil.md`)
-})
-
-// ---- compaction on /exit ----
-
-function exitEngine(on: On, usage?: { tokens?: number; window?: number }) {
-  const w = engine(on, usage)
-  // Who ran the engine's own /exit: the person (passed through) or the plugin (after compacting).
-  const exits: string[] = []
-  on('command.run', (_, e) => {
-    exits.push(e.origin.kind)
-    return { text: '' }
-  })
-  return { ...w, exits }
-}
-
-const slashExit = ($: Dollar, kind = 'composer') =>
-  $.command.run({ command: 'exit', args: '', origin: { kind }, presentation: { layout: 'main', columns: 120 } } as never) as Promise<{ text?: string }>
-
-/** /exit held back at 20%: the exit check is submitted and its turn has started. */
-async function exitCheck($: Dollar, on: On) {
-  const w = exitEngine(on)
-  await start($)
-  const r = await slashExit($)
-  await w.clock.advance(0)
-  await turnStart($, 'x1')
-  return { ...w, r }
-}
-
-test('exit: /exit past the break-even line compacts first, then exits with no continuation', async ($, on) => {
-  const w = await exitCheck($, on)
-  expect(w.r.text).toContain('Compacting before exit')
-  expect(w.exits).toEqual([])
-  expect(w.submits.length).toBe(1)
-  expect(w.submits[0].text).toContain('/exit')
-  expect(w.submits[0].text).toContain('compacts anyway with a generic summary')
-  await call($, HANDOFF)
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
+test('silent: at the quiet line, compacts after 3 minutes and submits nothing', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 160_000)
+  await w.clock.advance(3 * MIN - 1)
+  expect(w.compactCalls).toEqual([])
+  await w.clock.advance(1)
   expect(w.compactCalls.length).toBe(1)
-  await w.clock.advance(0)
-  expect(w.exits).toEqual(['plugin'])
-  expect(w.submits.length).toBe(1)
-  expect(w.log().map(l => l.result)).toEqual(expect.arrayContaining(['exit-check', 'queued', 'exit:compacting', 'done', 'exit']))
+  expect(w.submits).toEqual([])
+  expect(silentRows(w)).toMatchObject([{ result: 'silent', trigger: 'quiet', beforePct: 16, afterPct: 8, tokens: 160_000 }])
+  expect(typeof silentRows(w)[0]?.durationMs).toBe('number')
+  expect(w.statuses.at(-1)).toBeUndefined()
 })
 
-testZh('exit: the exit check reads in Chinese under language zh', async ($, on) => {
-  const w = await exitCheck($, on)
-  expect(w.r.text).toContain('退出前先压缩')
-  expect(w.submits[0].text).toContain('[self-compact 退出]')
+test('silent: below the quiet line nothing runs, however long it stays idle', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 159_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls).toEqual([])
 })
 
-test('exit: below the break-even line /exit leaves at once', async ($, on) => {
-  const w = exitEngine(on, { tokens: 70_000, window: 1_000_000 })
-  await start($)
-  await slashExit($)
-  await w.clock.advance(0)
-  expect(w.exits).toEqual(['composer'])
+test('silent: a prompt or a new turn cancels the timer', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 200_000)
+  await w.clock.advance(2 * MIN)
+  await userPrompt($, 'one more thing')
+  await w.clock.advance(60 * MIN)
+  expect(w.compactCalls).toEqual([])
+  await turn($, w, 200_000)
+  await w.clock.advance(2 * MIN)
+  await turnStart($, 't9')
+  await w.clock.advance(60 * MIN)
+  expect(w.compactCalls).toEqual([])
+})
+
+test('silent: a new conversation drops the timer', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 200_000)
+  await sessionEnd($)
+  await w.clock.advance(60 * MIN)
+  expect(w.compactCalls).toEqual([])
+})
+
+test('silent: a running agent, an open question and an Esc-ended turn do not block it; the question goes in verbatim', async ($, on) => {
+  const w = await session($, on)
+  w.agents.push({ id: 'a1', status: 'running' })
+  await turn($, w, 200_000, 'Draft ready.\n\nSend it to A or to B?', true)
+  await w.clock.advance(3 * MIN)
+  expect(w.compactCalls.length).toBe(1)
+  expect(w.compactCalls[0]).toContain('Draft ready.\n\nSend it to A or to B?')
+  expect(w.compactCalls[0]).toContain('请继续做 Task 3')
+  expect(w.compactCalls[0]).toContain('Chat: Chinese')
+})
+
+test('silent: the last handoff rides along', async ($, on) => {
+  const w = await session($, on)
+  await turnStart($, 't1')
+  w.usage.tokens = 200_000
+  await call($, HANDOFF)
+  await turnComplete($, 't1')
+  await w.clock.advance(1_500)
+  await turn($, w, 80_000)
+  await turn($, w, 300_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.compactCalls.length).toBe(2)
+  expect(w.compactCalls[1]).toContain('- 不要 push')
+  expect(w.compactCalls[1]).toContain('- 后台 agent A：完成后通知')
+})
+
+test('silent: the next real prompt carries the transcript pointer and the language line, once', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  await userPrompt($, 'back')
+  const first = (w.submits.at(-1)?.context ?? []).join('\n')
+  expect(first).toContain('~/.claude/projects/*/sess1.jsonl')
+  expect(first).toContain('Chat: Chinese')
+  await userPrompt($, 'again')
+  expect((w.submits.at(-1)?.context ?? []).join('\n')).not.toContain('.jsonl')
+})
+
+test('silent: a prompt typed while it runs goes through with the note, and no continuation follows', async ($, on) => {
+  const w = await session($, on)
+  w.wait.compactMs = 40_000
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.compactCalls.length).toBe(1)
+  await userPrompt($, 'typed meanwhile')
+  await w.clock.advance(40_000)
+  expect(w.submits.map(s => s.text)).toEqual(['typed meanwhile'])
+  expect((w.submits[0]?.context ?? []).join('\n')).toContain('.jsonl')
+  expect(silentRows(w)).toMatchObject([{ result: 'silent', durationMs: 40_000 }])
+})
+
+test('silent: compact_now is denied while it runs', async ($, on) => {
+  const w = await session($, on)
+  w.wait.compactMs = 40_000
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect((await call($, HANDOFF)).deny).toContain('already running')
+  await w.clock.advance(40_000)
+  expect(w.compactCalls.length).toBe(1)
   expect(w.submits).toEqual([])
 })
 
-test('exit: exitCompact=false leaves at once', { options: { exitCompact: false } }, async ($, on) => {
-  const w = exitEngine(on)
-  await start($)
-  await slashExit($)
-  expect(w.exits).toEqual(['composer'])
-})
-
-test('exit: a non-interactive session and a plugin-run /exit pass through', async ($, on) => {
-  const w = exitEngine(on)
-  await start($)
-  await slashExit($, 'plugin')
-  expect(w.exits).toEqual(['plugin'])
-  await start($, false)
-  await slashExit($)
-  expect(w.exits).toEqual(['plugin', 'composer'])
-})
-
-test('exit: a declined exit check still compacts, with generic instructions, then exits', async ($, on) => {
-  const w = await exitCheck($, on)
-  await turnComplete($, 'x1', false, 'skip: mid review')
-  expect(w.compactCalls.length).toBe(0)
-  await w.clock.advance(1_500)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.compactCalls[0]).toContain('ended the session with /exit')
-  await w.clock.advance(0)
-  expect(w.exits).toEqual(['plugin'])
-  expect(w.submits.length).toBe(1)
-  expect(w.toasts).toEqual(['compacted 20% → 8%'])
-  expect(w.log().map(l => l.result)).toEqual(expect.arrayContaining(['exit:declined', 'exit:direct', 'exit']))
-})
-
-test('exit: a denied compact_now on the exit check falls back the same way', async ($, on) => {
-  const w = await exitCheck($, on)
-  await call($, { ...HANDOFF, done: [] })
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.exits).toEqual(['plugin'])
-})
-
-test('exit: Esc during the fallback compaction keeps the session; a failed one still exits', async ($, on) => {
-  const w = await exitCheck($, on)
-  w.compactPlan.splice(0, 1, 'abort', 'busy')
-  await turnComplete($, 'x1', false, 'skip: x')
-  await w.clock.advance(1_500)
-  await w.clock.advance(60_000)
-  expect(w.exits).toEqual([])
-  expect(w.log().map(l => l.result)).toContain('exit:aborted')
-  await slashExit($)
-  await w.clock.advance(0)
-  await turnStart($, 'x2')
-  await turnComplete($, 'x2', false, 'skip: x')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(w.compactCalls.length).toBe(2)
-  expect(w.exits).toEqual(['plugin'])
-  expect(w.log().map(l => l.result)).toContain('exit:failed')
-})
-
-test('exit: a message typed before the fallback runs cancels it', async ($, on) => {
-  const w = await exitCheck($, on)
-  await turnComplete($, 'x1', false, 'skip: x')
-  await userPrompt($, 'actually, one more thing')
-  await w.clock.advance(60_000)
-  expect(w.compactCalls.length).toBe(0)
-  expect(w.exits).toEqual([])
-})
-
-test('exit: Esc on the exit check keeps the session, and a later compaction continues instead of exiting', async ($, on) => {
-  const w = await exitCheck($, on)
-  await turnComplete($, 'x1', true)
-  await w.clock.advance(60_000)
-  expect(w.exits).toEqual([])
-  expect(w.log().map(l => l.result)).toContain('exit:aborted')
-  await turnStart($, 't2')
+test('silent: a queued compact_now runs alone and only its continuation follows', async ($, on) => {
+  const w = await session($, on)
+  await turnStart($, 't1')
+  w.usage.tokens = 200_000
+  await modelStep($, w, 200_000)
   await call($, HANDOFF)
-  await turnComplete($, 't2')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.exits).toEqual([])
-  expect(w.submits.at(-1)?.text).toContain('20% → 8%')
-})
-
-test('exit: Esc during the compaction keeps the session', async ($, on) => {
-  const w = await exitCheck($, on)
-  w.compactPlan.splice(0, 1, 'abort')
-  await call($, HANDOFF)
-  await turnComplete($, 'x1')
-  await w.clock.advance(60_000)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.exits).toEqual([])
-})
-
-test('exit: a second /exit while the first waits leaves now', async ($, on) => {
-  const w = await exitCheck($, on)
-  await slashExit($)
-  expect(w.exits).toEqual(['composer'])
-  expect(w.log().map(l => l.result)).toContain('exit:forced')
-})
-
-test('exit: typing a message instead cancels the exit; the compaction continues as usual', async ($, on) => {
-  const w = await exitCheck($, on)
-  await call($, HANDOFF)
-  await userPrompt($, 'wait, one more thing')
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(w.compactCalls.length).toBe(1)
-  expect(w.exits).toEqual([])
-  expect(w.submits.at(-1)?.text).toContain('20% → 8%')
-  expect(w.log().map(l => l.result)).toContain('exit:cancelled')
-})
-
-test('exit: a compaction that keeps failing gives up and exits, with no wait for a next turn', async ($, on) => {
-  const w = await exitCheck($, on)
+  await turnComplete($, 't1')
   w.compactPlan.splice(0, 1, 'busy')
-  await call($, HANDOFF)
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
-  for (let i = 0; i < 5; i++) await w.clock.advance(2_000)
-  await w.clock.advance(0)
+  // All retries fail: the request waits for the next turn end, and nothing silent runs meanwhile.
+  await w.clock.advance(60 * MIN)
   expect(w.compactCalls.length).toBe(6)
-  expect(w.exits).toEqual(['plugin'])
-  expect(w.log().map(l => l.result)).toContain('failed')
+  expect(silentRows(w)).toEqual([])
 })
-// ---- exit tier, weighted by the learned resume rate ----
-// Default engine: P = 90k, so floor C(20) = 150k and cold C(40) = 119.2k.
 
-type ExitsFile = { n: number; resumed: number; recent: string[] }
-const savedExits = (w: W) => (JSON.parse(w.files.get(`${ROOT}/profile.json`) ?? '{}') as { exits?: ExitsFile }).exits
+test('silent: a failure retries once, then stays quiet until the next turn', async ($, on) => {
+  const w = await session($, on)
+  w.compactPlan.splice(0, 1, 'busy')
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.compactCalls.length).toBe(1)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls.length).toBe(2)
+  expect(silentRows(w)).toMatchObject([{ result: 'silent:failed', trigger: 'quiet', reason: 'busy' }, { result: 'silent:failed', reason: 'busy' }])
+  expect(w.submits).toEqual([])
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.compactCalls.length).toBe(3)
+})
 
-/** An engine at `tokens` with exit stats already in profile.json; /exit sent, then `advance(0)` lets the hold land. */
-async function exitAt($: Dollar, on: On, tokens: number, exits?: ExitsFile) {
-  const w = exitEngine(on, { tokens, window: 1_000_000 })
-  if (exits !== undefined) w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
-  await start($)
-  const r = await slashExit($)
-  await w.clock.advance(0)
-  return { ...w, r }
+test('silent: Esc during it is final', async ($, on) => {
+  const w = await session($, on)
+  w.compactPlan.splice(0, 1, 'abort')
+  await turn($, w, 200_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls.length).toBe(1)
+  await userPrompt($, 'hi')
+  expect((w.submits[0]?.context ?? []).join('\n')).not.toContain('.jsonl')
+})
+
+for (const [name, options, env] of [
+  ['silentCompact=false', { silentCompact: false }, {}],
+  ['enabled=false', { enabled: false }, {}],
+  ['DISABLE_COMPACT=1', {}, { DISABLE_COMPACT: '1' }],
+] as const) {
+  test(`silent: off with ${name}`, { options }, async ($, on) => {
+    const w = await session($, on, env)
+    await turn($, w, 300_000)
+    await w.clock.advance(120 * MIN)
+    expect(w.compactCalls).toEqual([])
+  })
 }
 
-test('exitResumeRate: unknown below 10 exits, resumed / n after, capped at 1', () => {
-  expect(exitResumeRate(undefined)).toBeUndefined()
-  expect(exitResumeRate({ n: 9, resumed: 9, recent: [] })).toBeUndefined()
-  expect(exitResumeRate({ n: 10, resumed: 5, recent: [] })).toBe(0.5)
-  expect(exitResumeRate({ n: 10, resumed: 0, recent: [] })).toBe(0)
-  expect(exitResumeRate({ n: 10, resumed: 12, recent: [] })).toBe(1)
+test('silent: never in an ordinary -p run', async ($, on) => {
+  const w = await session($, on, {}, false)
+  await turn($, w, 300_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls).toEqual([])
 })
 
-test('thresholds: the exit tier is the floor without a resume rate, and 0.5 or 1 weigh the cold break-even', () => {
-  const t = thresholds(103_000, 1_000_000, LEGACY_CFG)
-  expect(t.exit).toBe(t.floor)
-  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 0.5).exit).toBe(callsToTokens(20, 103_000, 105_000))
-  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 1).exit).toBe(callsToTokens(40, 103_000, 105_000))
-  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 1).exit).toBe(t.cold)
-  // Never resumed: two calls of payback, so the tier runs up to urgent.
-  expect(thresholds(103_000, 1_000_000, LEGACY_CFG, 1_000_000, 0).exit).toBe(t.urgent)
+/** An Orca chat whose /compact runs as a turn of its own, as the headless engine does; `compacts` is what the command does. */
+async function orcaSession($: Dollar, on: On, compacts: (args: string, w: W) => Promise<unknown> | void) {
+  const commands: string[] = []
+  const box: { w?: W } = {}
+  on('command.run', async (_, e) => {
+    commands.push(e.command)
+    await turnStart($, 'cmd')
+    await compacts(e.args ?? '', box.w as W)
+    await turnComplete($, 'cmd')
+    return {}
+  })
+  const w = await session($, on, ORCA_ENV, false)
+  box.w = w
+  return { ...w, commands }
+}
+
+const viaHook = ($: Dollar) => (args: string) => $.session.compact({ trigger: 'manual', instructions: args, messages: COMPACT_MSGS } as never)
+
+test('silent (Orca): runs /compact once, with no re-arm from its own turn', async ($, on) => {
+  const w = await orcaSession($, on, viaHook($))
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.commands).toEqual(['compact'])
+  expect(silentRows(w)).toMatchObject([{ result: 'silent', trigger: 'quiet' }])
+  await w.clock.advance(300 * MIN)
+  expect(w.commands.length).toBe(1)
+  expect(w.submits).toEqual([])
 })
 
-test('exit gate: with no exit data it is the floor', { options: LEGACY }, async ($, on) => {
-  const below = await exitAt($, on, 149_000)
-  expect(below.exits).toEqual(['composer'])
-  expect(below.submits).toEqual([])
+test('silent (Orca): an unconfirmed outcome that still reads large does not loop', async ($, on) => {
+  const w = await orcaSession($, on, () => {})
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(silentRows(w)).toMatchObject([{ result: 'silent', unconfirmed: true }])
+  // A late end of the command's own turn changes nothing.
+  await turnComplete($, 'cmd')
+  await w.clock.advance(300 * MIN)
+  expect(w.commands.length).toBe(1)
+  // The next real turn arms it again.
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.commands.length).toBe(2)
 })
 
-test('exit gate: with no exit data, at the floor it holds the exit', async ($, on) => {
-  const w = await exitAt($, on, 150_000)
-  expect(w.exits).toEqual([])
-  expect(w.r.text).toContain('Compacting before exit')
+test('silent (Orca): the host\'s message counts as the person\'s', async ($, on) => {
+  const w = await orcaSession($, on, viaHook($))
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  await $.prompt.submit({ text: 'hi', origin: { kind: 'sdk' }, wait: false } as never)
+  expect((w.submits[0]?.context ?? []).join('\n')).toContain('.jsonl')
 })
 
-test('exit gate: fewer than 10 exits on record still reads as the floor', async ($, on) => {
-  const w = await exitAt($, on, 130_000, { n: 9, resumed: 9, recent: [] })
-  expect(w.exits).toEqual(['composer'])
-})
+// ---- compactions the plugin did not start ----
 
-test('exit gate: n >= 10 and r = 1 uses the cold tier, and compact_now passes at that tier', async ($, on) => {
-  const w = await exitAt($, on, 125_000, { n: 10, resumed: 10, recent: [] })
-  expect(w.exits).toEqual([])
-  expect(w.r.text).toContain('Compacting before exit')
-  await w.clock.advance(0)
-  await turnStart($, 'x1')
-  const r = await call($, HANDOFF)
-  expect(r.deny).toBeUndefined()
-  expect(w.handoffs().length).toBe(1)
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
-  // Below the floor, the queued compaction still runs: it is not taken for preempted.
+const auto = ($: Dollar, extra: Record<string, unknown> = {}) =>
+  $.session.compact({ trigger: 'auto', messages: COMPACT_MSGS, ...extra } as never) as Promise<{ skip?: string }>
+
+test('auto: an engine-started compaction at 100k goes through, with instructions', async ($, on) => {
+  const w = await session($, on)
+  w.usage.tokens = 100_000
+  expect((await auto($)).skip).toBeUndefined()
   expect(w.compactCalls.length).toBe(1)
-  await w.clock.advance(0)
-  expect(w.exits).toEqual(['plugin'])
-  expect(w.log().map(l => l.result)).toContain('done')
+  expect(w.compactCalls[0]).toContain(STRINGS.en.autoPreamble)
+  expect(w.log().at(-1)).toMatchObject({ result: 'external', trigger: 'auto', injected: true })
 })
 
-test('exit gate: n >= 10 and r = 1 lets a context just under the cold tier leave', async ($, on) => {
-  const w = await exitAt($, on, 118_000, { n: 10, resumed: 10, recent: [] })
-  expect(w.exits).toEqual(['composer'])
+test('auto: runs when usage cannot be read, for subagents and for /compact', async ($, on) => {
+  const w = await session($, on)
+  expect((await auto($, { agentId: 'sub1' })).skip).toBeUndefined()
+  expect((await auto($, { trigger: 'manual' })).skip).toBeUndefined()
+  w.fail.usage = true
+  expect((await auto($)).skip).toBeUndefined()
+  expect(w.compactCalls.length).toBe(3)
 })
 
-test('exit gate: sessions that never resume raise the tier, so the exit leaves', async ($, on) => {
-  const w = await exitAt($, on, 200_000, { n: 10, resumed: 0, recent: [] })
-  expect(w.exits).toEqual(['composer'])
-})
-
-test('exit compaction (queued) counts once and remembers the session id', async ($, on) => {
-  const w = await exitCheck($, on)
-  await call($, HANDOFF)
-  await turnComplete($, 'x1')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
-})
-
-test('exit compaction (generic fallback) counts too, and a second exit of the same session does not recount', async ($, on) => {
-  const w = await exitCheck($, on)
-  await turnComplete($, 'x1', false, 'skip: mid review')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+test('auto: cancels the silent timer', async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 200_000)
+  await auto($)
   w.usage.tokens = 200_000
-  await slashExit($)
-  await w.clock.advance(0)
-  await turnStart($, 'x2')
-  await turnComplete($, 'x2', false, 'skip: mid review')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(w.compactCalls.length).toBe(2)
-  expect(savedExits(w)).toEqual({ n: 1, resumed: 0, recent: ['sess1'] })
+  await w.clock.advance(60 * MIN)
+  expect(w.compactCalls.length).toBe(1)
 })
 
-test('exit compaction: a failed or aborted one is not counted', async ($, on) => {
-  const w = await exitCheck($, on)
-  w.compactPlan.splice(0, 1, 'abort')
-  await turnComplete($, 'x1', false, 'skip: mid review')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  expect(savedExits(w)).toBeUndefined()
+test('options: leftover keys of removed options are ignored without an error', { options: { idleCompact: true, idleCompactAfterMin: 1, exitCompact: true } }, async ($, on) => {
+  const w = await session($, on)
+  await turn($, w, 150_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls).toEqual([])
+  expect(w.log().filter(l => l.result === 'deprecated').length).toBe(1)
 })
 
-test('exit compaction: recent keeps the latest 50 ids', async ($, on) => {
-  const ids = Array.from({ length: 50 }, (_, i) => `old${i}`)
-  const w = exitEngine(on, { tokens: 200_000, window: 1_000_000 })
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 50, resumed: 50, recent: ids } }))
-  await start($)
-  await slashExit($)
-  await w.clock.advance(0)
-  await turnStart($, 'x1')
-  await turnComplete($, 'x1', false, 'skip: mid review')
-  await w.clock.advance(1_500)
-  await w.clock.advance(0)
-  const e = savedExits(w) as ExitsFile
-  expect(e.n).toBe(51)
-  expect(e.recent.length).toBe(50)
-  expect(e.recent[0]).toBe('old1')
-  expect(e.recent.at(-1)).toBe('sess1')
+test('auto: a precompute is no P sample', async ($, on) => {
+  const w = await session($, on)
+  await auto($, { trigger: 'precompute' })
+  await modelStep($, w, 170_000)
+  expect(w.log().some(l => l.result === 'p-sample')).toBe(false)
 })
 
-test('session start: a session id left by an exit compaction counts as resumed and leaves recent', async ($, on) => {
-  const w = engine(on)
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 3, resumed: 1, recent: ['other', 'sess1'] } }))
-  await start($)
-  expect(savedExits(w)).toEqual({ n: 3, resumed: 2, recent: ['other'] })
+// ---- steer line ----
+
+test('steer: one line at the steer line, again after each further 5%', async ($, on) => {
+  const w = await session($, on)
+  await turnStart($, 't1')
+  await modelStep($, w, 219_000)
+  expect(await ctxOf($)).toBe('')
+  await modelStep($, w, 220_000)
+  expect(await ctxOf($)).toBe(STRINGS.en.steer(22))
+  await modelStep($, w, 269_000)
+  expect(await ctxOf($)).toBe('')
+  await modelStep($, w, 270_000)
+  expect(await ctxOf($)).toBe(STRINGS.en.steer(27))
 })
 
-test('session start: an id not in recent changes nothing', async ($, on) => {
-  const w = engine(on)
-  const exits = { n: 3, resumed: 1, recent: ['other'] }
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits }))
-  await start($)
-  expect(savedExits(w)).toEqual(exits)
+test('steer: starts over after a compaction, and is dropped once compact_now is queued', async ($, on) => {
+  const w = await session($, on)
+  await modelStep($, w, 230_000)
+  expect(await ctxOf($)).toContain('23%')
+  await modelStep($, w, 80_000)
+  await modelStep($, w, 230_000)
+  w.usage.tokens = 230_000
+  await call($, HANDOFF)
+  expect(await ctxOf($)).toBe('')
 })
 
-test('session start: the resume that lifts n to 10 feeds the same session\'s exit gate', async ($, on) => {
-  const w = exitEngine(on, { tokens: 125_000, window: 1_000_000 })
-  w.files.set(`${ROOT}/profile.json`, JSON.stringify({ byProject: {}, exits: { n: 10, resumed: 9, recent: ['sess1'] } }))
-  await start($)
-  expect(savedExits(w)).toEqual({ n: 10, resumed: 10, recent: [] })
-  await slashExit($)
-  await w.clock.advance(0)
-  expect(w.exits).toEqual([])
-})
-
-test('parseProfile: a malformed exits key is dropped, a valid one kept', () => {
-  const parse = (exits: unknown) => parseProfile(JSON.stringify({ byProject: {}, exits })).exits
-  expect(parse('x')).toBeUndefined()
-  expect(parse([1])).toBeUndefined()
-  expect(parse({ n: 'a', resumed: 0, recent: [] })).toBeUndefined()
-  expect(parse({ n: -1, resumed: 0, recent: [] })).toBeUndefined()
-  expect(parse({ n: 3, resumed: null, recent: [] })).toBeUndefined()
-  expect(parse({ n: 3, resumed: 1, recent: 'a' })).toBeUndefined()
-  expect(parse({ n: 3, resumed: 1, recent: ['a', 5, 'b'] })).toEqual({ n: 3, resumed: 1, recent: ['a', 'b'] })
-  const many = Array.from({ length: 60 }, (_, i) => `s${i}`)
-  expect(parse({ n: 60, resumed: 2, recent: many })?.recent).toEqual(many.slice(10))
+test('steer: works with silentCompact=false; subagent steps do not count', { options: { silentCompact: false } }, async ($, on) => {
+  const w = await session($, on)
+  await modelStep($, w, 300_000, 'sub1')
+  expect(await ctxOf($)).toBe('')
+  await modelStep($, w, 300_000)
+  expect(await ctxOf($)).toContain('compact_now')
 })

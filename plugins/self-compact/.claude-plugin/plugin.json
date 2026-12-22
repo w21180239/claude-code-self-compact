@@ -1,7 +1,7 @@
 {
   "name": "self-compact",
-  "version": "0.15.0",
-  "description": "Claude Code plugin that lets Claude compact its own context at task milestones: agent-initiated /compact with self-written handoff instructions, gated by context size, then auto-continue. Smarter auto-compact for long sessions. English and Chinese UI.",
+  "version": "0.16.0",
+  "description": "Compacts long Claude Code sessions silently at quiet moments, before the context gets expensive, and gives Claude a compact_now tool with a self-written handoff for the middle of a long task. English and Chinese UI.",
   "author": { "name": "w21180239" },
   "license": "MIT",
   "repository": "https://github.com/w21180239/claude-code-self-compact",
@@ -11,116 +11,44 @@
     "language": {
       "type": "string",
       "title": "Language",
-      "description": "Language of everything the plugin shows or tells Claude: \"en\" (default) or \"zh\". Any other value falls back to English.",
+      "description": "En or zh: language of everything the plugin shows or tells Claude; any other value is en",
       "default": "en"
-    },
-    "floorPct": {
-      "type": "number",
-      "title": "Extra floor (%)",
-      "description": "Optional extra floor as a percentage of the window; the floor is the larger of this and the floorCalls size. 0 disables it",
-      "default": 0
-    },
-    "floorCalls": {
-      "type": "number",
-      "title": "Floor payback (calls)",
-      "description": "The floor is the context size at which compacting pays back within this many later calls. At least 2",
-      "default": 40
-    },
-    "nodeCalls": {
-      "type": "number",
-      "title": "Node payback (calls)",
-      "description": "Any clean node may compact from the size that pays back within this many calls. At least 2",
-      "default": 20
-    },
-    "workCalls": {
-      "type": "number",
-      "title": "Work payback (calls)",
-      "description": "The turn-end self-check treats a block of work as a node from the size that pays back within this many calls. At least 2",
-      "default": 15
-    },
-    "urgentK": {
-      "type": "number",
-      "title": "Urgent size (k tokens)",
-      "description": "From this size (capped at 80% of the window) the reminder escalates to compacting at the next safe step; every other tier is capped at it. Minimum 50",
-      "default": 350
-    },
-    "compactCostK": {
-      "type": "number",
-      "title": "Compaction cost (k tokens)",
-      "description": "Fixed cost of one compaction (summary plus re-caching) in the payback formula. Minimum 1",
-      "default": 170
-    },
-    "nudgeStepPct": {
-      "type": "number",
-      "title": "Nudge step (%)",
-      "description": "Remind again after each further rise of this many percentage points",
-      "default": 5
-    },
-    "hotWindow": {
-      "type": "number",
-      "title": "Hot skill window (requests)",
-      "description": "A skill used within this many main requests is hot at compaction: its references ride the resume message. Minimum 1",
-      "default": 20
-    },
-    "refInlineK": {
-      "type": "number",
-      "title": "Inline reference size (k tokens)",
-      "description": "A skill reference of at most this many thousand tokens is inlined into the resume message; larger ones are listed by path. 0 lists every reference",
-      "default": 2
-    },
-    "skillBudgetK": {
-      "type": "number",
-      "title": "Skill reference budget (k tokens)",
-      "description": "Total thousand tokens of inlined skill references per compaction. 0 inlines nothing",
-      "default": 6
     },
     "enabled": {
       "type": "boolean",
       "title": "Enabled",
-      "description": "When off, every compact_now call is denied and no nudges are sent",
+      "description": "False: compact_now is denied and the plugin does nothing else",
+      "default": true
+    },
+    "quietGainK": {
+      "type": "number",
+      "title": "Quiet line (k tokens over P)",
+      "description": "Quiet line, in thousand tokens above P (the learned size after a compaction)",
+      "default": 70
+    },
+    "steerGainK": {
+      "type": "number",
+      "title": "Steer line (k tokens over P)",
+      "description": "Steer line, in thousand tokens above P",
+      "default": 130
+    },
+    "quietAfterMin": {
+      "type": "number",
+      "title": "Quiet delay (minutes)",
+      "description": "Minutes of quiet after a turn before a silent compaction at the quiet line; minimum 1",
+      "default": 3
+    },
+    "silentCompact": {
+      "type": "boolean",
+      "title": "Silent compaction",
+      "description": "False: no silent compaction; compact_now, the steer line and the added instructions stay",
       "default": true
     },
     "releaseStopHooks": {
       "type": "boolean",
       "title": "Release Stop hooks",
-      "description": "Let a queued compaction end a turn that another Stop hook (such as /goal) holds open. Has no effect where Claude Code's built-in guard (cc-plugin-sec-default) loads — Team/Enterprise logins and machines with managed settings — because user mods' Stop hooks don't run there.",
+      "description": "True: a queued compaction ends a turn that another Stop hook (such as /goal) holds open; works only where user mods may hook Stop",
       "default": false
-    },
-    "autoNodes": {
-      "type": "boolean",
-      "title": "Autonomous node triggers",
-      "description": "Flag node-like tool calls (push, PR, spec/plan written, todos done), run a turn-end self-check and hint on topic switches so Claude compacts without being asked. Off disables all three",
-      "default": true
-    },
-    "turnEndCheck": {
-      "type": "boolean",
-      "title": "Turn-end self-check",
-      "description": "After a node or a long uncompacted stretch, submit one short prompt asking Claude whether to compact. Needs Autonomous node triggers",
-      "default": true
-    },
-    "exitCompact": {
-      "type": "boolean",
-      "title": "Compact on /exit",
-      "description": "When you leave with /exit and the context is past the break-even line, Claude writes a handoff and compacts first, then the session exits, so a later resume starts small. Closing the window or Ctrl+C exits as usual",
-      "default": true
-    },
-    "idleColdGate": {
-      "type": "boolean",
-      "title": "Skip idle compaction below the cold tier",
-      "description": "Skip the engine's idle compaction (about 54 minutes after the last answer) while the context is below the cold tier, where compacting costs more than it saves. Threshold auto-compact, /compact and subagents are never skipped. Superseded by Idle compaction check when that is on",
-      "default": true
-    },
-    "idleCompact": {
-      "type": "boolean",
-      "title": "Idle compaction check",
-      "description": "After the session has been idle for the time below, with the context above the cold tier, ask Claude whether to compact before the 1-hour cache expires. Replaces the engine's idle compaction: its main-session auto compactions below the urgent tier are skipped. Threshold auto-compact still runs",
-      "default": true
-    },
-    "idleCompactAfterMin": {
-      "type": "number",
-      "title": "Idle check after (minutes)",
-      "description": "Idle time before the idle check; keep it under 60 so it lands before the prompt cache expires, with room for one model turn and the compaction. Minimum 1",
-      "default": 50
     }
   }
 }

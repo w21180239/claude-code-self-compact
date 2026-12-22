@@ -1,6 +1,6 @@
 # Contributing
 
-The most useful things you can send are bug reports with a `log.jsonl` excerpt, compactions that dropped something a handoff should have kept, and nudges that arrived at the wrong moment. Open an issue with your Claude Code version, the context window size and what happened.
+The most useful things you can send are bug reports with a `log.jsonl` excerpt, compactions that dropped something a handoff should have kept, and compactions that ran at the wrong moment. Open an issue with your Claude Code version, the context window size and what happened.
 
 ## Pull requests
 
