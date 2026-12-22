@@ -56,11 +56,11 @@ Simulated estimates: a replay of 14 days of transcripts (1,502 sessions, 38,549 
 | --- | --- | --- |
 | 0.15.0 as it ran | $2,457 | 12% |
 | same thresholds, asking the model and continuing more eagerly | about $2,560 | not reported |
-| the plugin compacts at quiet moments: no question, no continuation | about $2,401 | about 1% |
+| 0.16.0: compacts at quiet moments, no question, no continuation, idle left to Claude Code | $2,460 | about 6% |
 
-Two measurements explain the gap. Every continuation writes about 77k tokens to cache at once ($0.6), and in an idle session that cache goes cold unused. Across 254 self-checks and 140 node nudges the model compacted 103 times and declined 193 times, nearly always because it was waiting for the user, a background job was running, or little work was left: all cases where a silent compaction is safe.
+The cost is level with 0.15.0; the gain is fewer very large requests and no questions about compacting. Two measurements explain why asking costs more. Every continuation writes about 77k tokens to cache at once ($0.6), and in an idle session that cache goes cold unused. Across 254 self-checks and 140 node nudges the model compacted 103 times and declined 193 times, nearly always because it was waiting for the user, a background job was running, or little work was left: all cases where a silent compaction is safe.
 
-The replay still had an idle timer in the plugin. Leaving idle compaction to Claude Code adds an estimated $18 over the 14 days in Orca chats, less than 1% (also simulated).
+An idle timer in the plugin would save an estimated $18 more over the 14 days in Orca chats, less than 1%, which does not justify a second idle mechanism.
 
 ## Requirements
 

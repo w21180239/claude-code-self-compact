@@ -2,7 +2,7 @@
 
 ## 0.16.0 - 2026-12-22
 
-- Changed: the plugin decides when to compact. A session at or above the quiet line (P + 70k) after a turn is compacted after 3 quiet minutes, with no prompt before or after. Open questions, unsent drafts and running background jobs are copied verbatim into the summary. Log rows `silent` and `silent:failed`. In a simulated replay of 14 days this design cost about 2% less than 0.15.0 and took requests above 200k from 12% to about 1%.
+- Changed: the plugin decides when to compact. A session at or above the quiet line (P + 70k) after a turn is compacted after 3 quiet minutes, with no prompt before or after. Open questions, unsent drafts and running background jobs are copied verbatim into the summary. Log rows `silent` and `silent:failed`. In a simulated replay of 14 days this design cost the same as 0.15.0 ($2,460 against $2,457) and took requests above 200k from 12% to about 6%.
 - Changed: during a turn, one line from the steer line (P + 130k) on, repeated every 5%, asks Claude to call `compact_now`. `compact_now` is denied below P + 35k.
 - Changed: a compaction Claude Code starts is never skipped. It only gets the plugin's instructions, which now also carry the last answer and the last 5 user messages.
 - Changed: the tool description is short and static. `compact_now` is no longer denied after `AskUserQuestion`. `enabled=false` turns every plugin behaviour off, added instructions included.
