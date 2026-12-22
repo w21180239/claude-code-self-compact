@@ -88,7 +88,7 @@ const EN = {
   toastDone: (before: string, after: string) => `compacted ${before}% → ${after}%`,
   steer: (pct: number) =>
     `[self-compact] Context ${pct}%. Call compact_now as soon as the current edit or command is complete, before starting the next step; work resumes at next by itself. ` +
-    'Open questions, running background jobs and unsent drafts are not reasons to wait: write them verbatim in pending. The only reason to continue is a half-applied change, or a task that ends within a few calls.',
+    'You judge the moment: finish a step whose details a summary would lose (a debugging loop, a comparison with values just measured) first. Open questions, running background jobs and unsent drafts are not reasons to wait: write them verbatim in pending. The only reason to continue is a half-applied change, or a task that ends within a few calls.',
   stopReason: 'compact queued: ending this turn so it can run, then work continues automatically.',
   preamble:
     'This compaction was started by the model in the middle of a task. Write the summary from the handoff below: ' +
@@ -99,6 +99,16 @@ const EN = {
     'The model did not request this compaction, so there is no handoff. Write the summary so work can resume without the transcript: keep every instruction the user gave verbatim. ' +
     'Copy verbatim, never paraphrase: any question to the user that is still unanswered, with all its options; every unsent draft in full; every running background job with its id and how it reports back; file paths, commands, error strings, numbers and IDs. ' +
     'List the open items. End with "Next step": the work in progress, or who or what it waits for. When nothing is left to do, state plainly that the task is finished and the next turn waits for the user; do not invent follow-up work.',
+  judge:
+    'The session is quiet and its context is large. Decide whether this is a good point to compact it. You have no tools here; the user does not see this answer.\n' +
+    'Ask one thing: would the next step go worse from a good summary plus the files on disk than from the full context?\n' +
+    'COMPACT when a piece of work is closed, the task is finished, or the next step can start from a summary. These are not reasons to wait, a summary carries them verbatim: ' +
+    'a question or draft waits for the user; a background job runs and its result can be read on its own; nothing or little is left to do (the next message still pays for the whole context).\n' +
+    'WAIT when the next step needs detail that exists only in this context and a summary would lose: a debugging loop with a live hypothesis, a change applied halfway, ' +
+    'a result about to be compared with many values just measured, a long text being revised turn by turn and not saved in a file.\n' +
+    'First line: exactly COMPACT or WAIT, then ": " and the reason in one short sentence. ' +
+    'After COMPACT, add up to 15 lines for the summarizer: where the work stands, the next step, and the details it must keep verbatim.',
+  hJudge: 'Notes from the model for this summary',
   silentNote: '[self-compact] The context was compacted while the session was quiet.',
   prevHandoff: 'Carried over from the previous handoff of this session (check against the transcript; drop what is finished):',
   tail: (path: string) => `Full handoff written to: ${path} (readable after compaction)`,
@@ -182,7 +192,7 @@ const ZH: Strings = {
   toastDone: (before, after) => `压缩 ${before}% → ${after}%`,
   steer: pct =>
     `[self-compact] 上下文 ${pct}%。当前这处编辑或这条命令一完成，就调用 compact_now，再开始下一步；压完会自动按 next 接着做。` +
-    '没答的问题、在跑的后台任务、没发的草稿都不是等待的理由：逐字写进 pending。只有改动做到一半，或任务再有几次调用就结束时，才继续。',
+    '时机由你判断：如果这一步要用到摘要会丢的细节（调试循环、和刚量出的数值对照），先把它做完。没答的问题、在跑的后台任务、没发的草稿都不是等待的理由：逐字写进 pending。只有改动做到一半，或任务再有几次调用就结束时，才继续。',
   stopReason: 'compact 已排队：先结束本轮以执行压缩，随后自动续接。',
   preamble:
     '这是模型在任务中途主动发起的压缩，请按下面的交接单写摘要：' +
@@ -193,6 +203,16 @@ const ZH: Strings = {
     '这次压缩不是模型发起的，没有交接单。请把摘要写到无需原始对话也能接着干：用户给过的每一条指令逐字保留。' +
     '以下内容逐字照抄、不要转述：还没得到用户回答的问题及其全部选项；没发出的草稿全文；在跑的每个后台任务，带 ID 和回报方式；文件路径、命令、报错原文、数值和 ID。' +
     '列出未完成事项。以「下一步」收尾：正在做什么，或在等谁、等什么。如果已经没有要做的事，就直说任务已完成、下一轮等用户发话，不要编造后续工作。',
+  judge:
+    '会话现在安静，上下文已经很大。请判断现在是不是压缩的合适节点。这里没有工具可用，用户看不到这条回答。\n' +
+    '只问一件事：下一步如果只靠一份好的摘要加磁盘上的文件来做，会不会比带着完整上下文做得差？\n' +
+    '一块工作已收尾、任务已完成，或下一步能从摘要开始时，回答 COMPACT。以下都不是等待的理由，摘要会逐字带上：' +
+    '有问题或草稿在等用户；后台任务在跑，而它的结果可以单独看懂；没有或只剩一点工作（下一条消息仍要为整个上下文付费）。\n' +
+    '下一步要用到只存在于当前上下文、摘要会丢的细节时，回答 WAIT：调试循环进行中、假设还没验证；改动只做到一半；' +
+    '马上要拿结果和刚量出的一批数值逐项对照；一份长文本正逐轮修改，又没有存成文件。\n' +
+    '第一行只写 COMPACT 或 WAIT，接 ": " 和一句话理由。' +
+    '回答 COMPACT 时，再给写摘要的人最多 15 行：做到哪了、下一步是什么、哪些细节必须逐字保留。',
+  hJudge: '模型给这份摘要的说明',
   silentNote: '[self-compact] 会话安静时压缩过上下文。',
   prevHandoff: '以下沿用本会话上一份交接单（请对照对话核实，已完成的可丢）：',
   tail: path => `完整交接单已写入：${path}（压缩后可回读）`,
@@ -511,13 +531,14 @@ export function lastAnswer(msgs: readonly { role: string; text: string }[]): str
  */
 export function buildAutoInstructions(
   lang: Lang,
-  o: { language?: LangRules; answer?: string; userMsgs?: readonly string[]; intent?: string; prev?: Pick<Handoff, 'standing_orders' | 'pending'> },
+  o: { language?: LangRules; judged?: string; answer?: string; userMsgs?: readonly string[]; intent?: string; prev?: Pick<Handoff, 'standing_orders' | 'pending'> },
 ): string {
   const t = STRINGS[lang]
   const orders = o.prev?.standing_orders ?? []
   const build = (msgs: readonly string[], intent: string | undefined, pending: readonly string[]): string => {
     const out = [t.autoPreamble]
     if (hasLang(o.language)) out.push(t.langInstruction(o.language.chat === '' ? undefined : o.language.chat), bullets(langBullets(o.language, lang)))
+    if (o.judged) out.push(`## ${t.hJudge}`, fenced(o.judged))
     if (o.answer !== undefined) out.push(`## ${t.hLastAnswer}`, fenced(o.answer))
     if (orders.length > 0 || pending.length > 0) out.push(t.prevHandoff)
     if (orders.length > 0) out.push(`## ${t.hStanding}`, bullets(orders))
@@ -535,6 +556,18 @@ export function buildAutoInstructions(
   while (over() && pending.length > 0) pending = pending.slice(0, -1)
   const text = build(msgs, intent, pending)
   return text.length > INSTRUCTIONS_CAP ? `${text.slice(0, INSTRUCTIONS_CAP - 6)}\n[...]` : text
+}
+
+export const JUDGE_CAP = 2_500
+
+export type Verdict = { compact: boolean; reason: string; notes: string }
+
+/** Reads the model's answer to `judge`; undefined when it names neither verdict. */
+export function parseVerdict(text: string): Verdict | undefined {
+  const [first = '', ...rest] = text.trim().split('\n')
+  const m = /^[\s*`#]*(COMPACT|WAIT)\b[\s*`]*[:：]?[\s*`]*(.*)$/.exec(first)
+  if (m === null) return undefined
+  return { compact: m[1] === 'COMPACT', reason: (m[2] ?? '').trim(), notes: rest.join('\n').trim().slice(0, JUDGE_CAP) }
 }
 
 export type Continuation = {
@@ -605,6 +638,8 @@ const freshConversation = () => ({
   worked: false,
   timer: undefined as Timer | undefined,
   silentTimer: undefined as Timer | undefined,
+  /** Context size when the model last answered WAIT. */
+  waitedAt: undefined as number | undefined,
   retries: 0,
   // All retries failed: the next main turn end gets one last attempt.
   waitingNextTurn: false,
@@ -836,7 +871,7 @@ async function messagesOf($: Dollar): Promise<readonly { role: string; text: str
   return Array.isArray(raw) ? raw : []
 }
 
-async function autoInstructions($: Dollar, msgs: readonly { role: string; text: string }[]): Promise<string> {
+async function autoInstructions($: Dollar, msgs: readonly { role: string; text: string }[], judged?: string): Promise<string> {
   const root = await dataRoot($)
   const intent = root === undefined ? firstUserMessage(msgs) : await sessionIntent($, `${root}/${await $.session.id()}/intent.md`, msgs)
   const userMsgs = realUserMessages(msgs)
@@ -844,7 +879,7 @@ async function autoInstructions($: Dollar, msgs: readonly { role: string; text: 
   if (hasLang(merged)) state.lang = { chat: merged.chat, outputs: merged.outputs }
   // Mid-turn the last answer is an older turn's or a progress line.
   const answer = state.busy ? undefined : lastAnswer(msgs)
-  return buildAutoInstructions(state.cfg.language, { language: state.lang, answer, userMsgs, intent, prev: state.lastHandoff })
+  return buildAutoInstructions(state.cfg.language, { language: state.lang, judged, answer, userMsgs, intent, prev: state.lastHandoff })
 }
 
 // ---- one compaction ----
@@ -908,6 +943,7 @@ async function compactOnce($: Dollar, instructions: string, ctx: Usage): Promise
   if (r.skip !== undefined) return { failure: r.skip, final: r.final, before, durationMs }
   state.steer = undefined
   state.lastSteered = undefined
+  state.waitedAt = undefined
   state.awaitingPSample = true
   state.pSampleMax = r.unconfirmed && ctx.tokens !== undefined ? ctx.tokens - MIN_GAIN : undefined
   // The old step total is stale; the result's count stands in until the next step.
@@ -930,6 +966,8 @@ function reinforceLanguage(): void {
 // ---- silent compaction ----
 
 export const SILENT_RETRY_MS = 30_000
+/** After a WAIT the model is asked again only once the context has grown by this much. */
+export const REASK_GAIN = 10_000
 
 function cancelSilent(): void {
   state.armSeq++
@@ -944,20 +982,45 @@ async function armSilent($: Dollar): Promise<void> {
   if (!state.cfg.silentCompact || !state.worked || state.pending !== undefined || state.compacting || !(await active($))) return
   const u = await usageOf($)
   if (u.tokens === undefined || seq !== state.armSeq || state.busy || u.tokens < currentLines(u).quiet) return
+  if (state.waitedAt !== undefined && u.tokens < state.waitedAt + REASK_GAIN) return
   state.silentTimer = $.clock.after(state.cfg.quietAfterMin * 60_000, () => void runSilent($))
 }
 
-/** Compacts with no prompt before or after. Open questions, drafts and background jobs ride in the instructions. */
-async function runSilent($: Dollar, isRetry = false): Promise<void> {
+/**
+ * Asks the model, in a fork the conversation never sees, whether this is a good point. Undefined: no verdict, so nothing is
+ * compacted. No `effort`: another level can cost a cache write of the whole conversation.
+ */
+async function judge($: Dollar, tokens: number): Promise<Verdict | undefined> {
+  const r = await $.model.fork({ prompt: S().judge })
+  const v = r.isAnswered ? parseVerdict(r.text) : undefined
+  if (v === undefined) await logLine($, { result: 'judge:failed', tokens, reason: r.isAnswered ? `no verdict: ${r.text.slice(0, ERR_CAP)}` : r.reason })
+  else await logLine($, { result: v.compact ? 'judge:compact' : 'judge:wait', tokens, reason: v.reason })
+  return v
+}
+
+/** Compacts at a point the model approved, with no prompt before or after. Open questions, drafts and background jobs ride in the instructions. */
+async function runSilent($: Dollar, isRetry = false, notes?: string): Promise<void> {
   cancelSilent()
   const epoch = state.epoch
-  const free = (): boolean => epoch === state.epoch && !state.busy && state.pending === undefined && !state.compacting
+  const seq = state.armSeq
+  // A prompt or a turn since then moves armSeq: the verdict is about an older state.
+  const free = (): boolean => epoch === state.epoch && seq === state.armSeq && !state.busy && state.pending === undefined && !state.compacting
   let isOwner = false
   try {
     if (!free() || !(await active($))) return
     const u = await usageOf($)
     if (u.tokens === undefined || u.tokens < currentLines(u).quiet) return
-    const instructions = await autoInstructions($, await messagesOf($))
+    // A retry keeps the verdict.
+    if (!isRetry) {
+      const v = await judge($, u.tokens)
+      if (!free() || v === undefined) return
+      if (!v.compact) {
+        state.waitedAt = u.tokens
+        return
+      }
+      notes = v.notes
+    }
+    const instructions = await autoInstructions($, await messagesOf($), notes)
     if (!free()) return
     state.compacting = isOwner = true
     // Set before the run: a prompt typed meanwhile is read by the model after it.
@@ -973,7 +1036,7 @@ async function runSilent($: Dollar, isRetry = false): Promise<void> {
     state.silentNote = false
     // Esc and a final outcome end it; a prompt or turn since then starts its own quiet period.
     if (!isRetry && r.final !== true && !ABORTED.test(r.failure) && !state.worked && !state.busy) {
-      state.silentTimer = $.clock.after(SILENT_RETRY_MS, () => void runSilent($, true))
+      state.silentTimer = $.clock.after(SILENT_RETRY_MS, () => void runSilent($, true, notes))
     }
     await logLine($, { result: 'silent:failed', ...row, reason: r.failure })
   } catch (err) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 - 2026-12-22
+
+- Changed: the model judges the moment before a silent compaction. After the quiet minutes the plugin asks it in a fork of the conversation (`$.model.fork`), which reads the cached context and leaves no trace in the transcript. The question names the past wrong reasons to wait (a question or draft waiting for the user, a background job, little work left) and the ones that hold (a live debugging loop, a half-applied change, values or text held only in context).
+- Added: on `COMPACT` the model's notes on what to keep go into the summary instructions. On `WAIT` nothing is compacted and it is asked again once the context has grown by 10k. Without a verdict nothing is compacted.
+- Changed: the steer line tells Claude to finish a step whose details a summary would lose before it calls `compact_now`.
+- Added: log rows `judge:compact`, `judge:wait` and `judge:failed`, with the reason.
+
 ## 0.16.0 - 2026-12-22
 
 - Changed: the plugin decides when to compact. A session at or above the quiet line (P + 70k) after a turn is compacted after 3 quiet minutes, with no prompt before or after. Open questions, unsent drafts and running background jobs are copied verbatim into the summary. Log rows `silent` and `silent:failed`. In a simulated replay of 14 days this design cost the same as 0.15.0 ($2,460 against $2,457) and took requests above 200k from 12% to about 6%.

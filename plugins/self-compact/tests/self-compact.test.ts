@@ -21,6 +21,7 @@ import {
   linesFor,
   mergeLanguage,
   parseProfile,
+  parseVerdict,
   pickP,
   realUserMessages,
   renderHandoff,
@@ -273,6 +274,14 @@ function engine(
     usage.tokens = wait.afterTokens
     return { messages: [{ role: 'user', text: 'summary', toolUses: [] }], tokensAfter: wait.reportAfter }
   })
+  // The model's verdict on a quiet moment, asked in a fork.
+  const judge = { answer: 'COMPACT: the piece is closed' as string | undefined, ms: 0, prompts: [] as string[], efforts: [] as unknown[] }
+  on('model.fork', async (_, e) => {
+    judge.prompts.push(e.prompt)
+    judge.efforts.push(e.effort)
+    if (judge.ms > 0) await clock.sleep(judge.ms)
+    return { value: (judge.answer === undefined ? { isAnswered: false, reason: 'nothing-to-fork' } : { isAnswered: true, text: judge.answer, usage: {} }) as never }
+  })
   // What each model request reports as its context size, and what the user's Stop hooks answer.
   const step = { total: 65_000, index: 0 }
   const stopAnswer: { block?: string } = {}
@@ -302,7 +311,7 @@ function engine(
       .split('\n')
       .filter(Boolean)
       .map(l => JSON.parse(l) as { result: string; session: string; node?: string; pct?: number; reason?: string; beforePct?: number; afterPct?: number; durationMs?: number; trigger?: string; tokens?: number; unconfirmed?: boolean; injected?: boolean; pSample?: number; langSource?: string })
-  return { ask, clock, files, registered, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, messages, fail, agents }
+  return { judge, ask, clock, files, registered, statuses, handoffs, log, usage, compactPlan, compactCalls, toasts, submits, wait, step, stopAnswer, fsFlags, messages, fail, agents }
 }
 
 const start = ($: Dollar, isInteractive = true) =>
@@ -1782,6 +1791,73 @@ test('silent: a failure retries once, then stays quiet until the next turn', asy
   await turn($, w, 200_000)
   await w.clock.advance(3 * MIN)
   expect(w.compactCalls.length).toBe(3)
+})
+
+test('parseVerdict: verdict, reason and notes; anything else is no verdict', () => {
+  expect(parseVerdict('COMPACT: done\nState: x\nNext: y')).toEqual({ compact: true, reason: 'done', notes: 'State: x\nNext: y' })
+  expect(parseVerdict('**WAIT**：假设还没验证')).toEqual({ compact: false, reason: '假设还没验证', notes: '' })
+  for (const s of ['', 'I would COMPACT', 'COMPACTED: x', 'maybe']) expect(parseVerdict(s)).toBeUndefined()
+})
+
+test('judge prompt: past bad reasons are named as no reason to wait', () => {
+  for (const s of ['waits for the user', 'background job runs', 'little is left', 'debugging loop', 'halfway', 'COMPACT or WAIT']) expect(STRINGS.en.judge).toContain(s)
+  for (const s of ['在等用户', '后台任务在跑', '只剩一点工作', '调试循环', '只做到一半', 'COMPACT 或 WAIT']) expect(STRINGS.zh.judge).toContain(s)
+})
+
+test('judge: COMPACT hands its notes to the summary, at the session effort, and a retry does not ask again', async ($, on) => {
+  const w = await session($, on)
+  w.judge.answer = 'COMPACT: spec written\nNext: start Task 4'
+  w.compactPlan.splice(0, 1, 'busy', 'ok')
+  await turn($, w, 200_000)
+  await w.clock.advance(10 * MIN)
+  expect(w.judge.prompts).toEqual([STRINGS.en.judge])
+  expect(w.judge.efforts).toEqual([undefined])
+  expect(w.compactCalls.length).toBe(2)
+  for (const c of w.compactCalls) expect(c).toContain('Next: start Task 4')
+  expect(w.log().find(l => l.result === 'judge:compact')).toMatchObject({ reason: 'spec written', tokens: 200_000 })
+  expect(w.submits).toEqual([])
+})
+
+test('judge: WAIT compacts nothing and is asked again only after 10k more', async ($, on) => {
+  const w = await session($, on)
+  w.judge.answer = 'WAIT: live hypothesis'
+  await turn($, w, 200_000)
+  await w.clock.advance(120 * MIN)
+  await turn($, w, 209_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.judge.prompts.length).toBe(1)
+  expect(w.compactCalls).toEqual([])
+  w.judge.answer = 'COMPACT: fixed'
+  await turn($, w, 210_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.judge.prompts.length).toBe(2)
+  expect(w.compactCalls.length).toBe(1)
+})
+
+test('judge: no verdict, no compaction; the next turn end asks again', async ($, on) => {
+  const w = await session($, on)
+  w.judge.answer = undefined
+  await turn($, w, 200_000)
+  await w.clock.advance(120 * MIN)
+  w.judge.answer = 'hmm'
+  await turn($, w, 200_000)
+  await w.clock.advance(120 * MIN)
+  expect(w.compactCalls).toEqual([])
+  expect(w.log().filter(l => l.result === 'judge:failed').map(l => l.reason)).toEqual(['nothing-to-fork', 'no verdict: hmm'])
+})
+
+test('judge: a turn that starts and ends while it thinks voids the verdict', async ($, on) => {
+  const w = await session($, on)
+  w.judge.ms = 60_000
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  expect(w.judge.prompts.length).toBe(1)
+  await turn($, w, 201_000)
+  await w.clock.advance(2 * MIN)
+  expect(w.compactCalls).toEqual([])
+  await w.clock.advance(2 * MIN)
+  expect(w.judge.prompts.length).toBe(2)
+  expect(w.compactCalls.length).toBe(1)
 })
 
 test('silent: Esc during it is final', async ($, on) => {
