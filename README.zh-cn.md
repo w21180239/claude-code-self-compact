@@ -91,7 +91,13 @@ claude plugin install self-compact@claude-code-self-compact
 
 ## 配置
 
-通过插件设置修改，例如 `claude plugin configure self-compact`。
+通过插件设置修改，或在 shell 里保存：
+
+```bash
+echo '{"quietGainK": "90"}' | claude plugin configure self-compact@claude-code-self-compact --values-stdin
+```
+
+不带 `--values-stdin` 时，该命令只显示选项。
 
 | 选项 | 默认 | 含义 |
 | --- | --- | --- |
@@ -139,10 +145,10 @@ claude plugin install self-compact@claude-code-self-compact
 
 **Claude 说没有压缩工具。** 运行 `/reload-plugins`，在 `/plugin` 里确认 `self-compact` 已启用，并检查 `claude --version` 不低于 2.1.287。
 
-**它压过了吗？** toast 会显示 `A% → B%`，细节在日志里：
+**它压过了吗？** toast 会显示 `A% → B%`，细节在日志里（需要 `jq`）：
 
 ```bash
-jq -c 'select(.result | startswith("silent"))' ~/.claude/self-compact/log.jsonl
+jq -c 'select(.result | test("^(judge|silent)"))' ~/.claude/self-compact/log.jsonl
 ```
 
 **压得太早或太晚。** 调 `quietGainK` 或 `quietAfterMin`。

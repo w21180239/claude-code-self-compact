@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: the transcript pointer after a compaction follows `CLAUDE_CONFIG_DIR`; it always named `~/.claude`.
+- Fixed: the README's `claude plugin configure` command needs the full plugin id and `--values-stdin`.
+
 ## 0.17.0 - 2026-12-22
 
 - Changed: the model judges the moment before a silent compaction. After the quiet minutes the plugin asks it in a fork of the conversation (`$.model.fork`), which reads the cached context and leaves no trace in the transcript. The question names the past wrong reasons to wait (a question or draft waiting for the user, a background job, little work left) and the ones that hold (a live debugging loop, a half-applied change, values or text held only in context).

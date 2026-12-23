@@ -18,7 +18,7 @@ P is the learned post-compact size.
 | Line | Default | What happens |
 | --- | --- | --- |
 | floor | P + 35k (fixed) | below it `compact_now` is denied |
-| quiet | P + 70k | after `quietAfterMin` quiet minutes at a turn end: silent compaction |
+| quiet | P + 70k | after `quietAfterMin` quiet minutes at a turn end: the model judges the moment, then silent compaction or wait |
 | steer | P + 130k | during a turn: one line asks Claude to call `compact_now` at the next safe step; again after each further 5% |
 | engine auto-compact | `autoCompactWindow` | backstop, with the plugin's instructions |
 
