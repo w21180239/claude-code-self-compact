@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.17.1 - 2026-12-23
 
 - Fixed: the transcript pointer after a compaction follows `CLAUDE_CONFIG_DIR`; it always named `~/.claude`.
 - Fixed: the README's `claude plugin configure` command needs the full plugin id and `--values-stdin`.
