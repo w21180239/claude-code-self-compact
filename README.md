@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **This repository is no longer maintained.** It is now part of [CompactWise](https://github.com/w21180239/compact-wise), one plugin for Claude Code, DeepSeek Harness and Pi. See the [migration guide](https://github.com/w21180239/compact-wise/blob/main/docs/en/MIGRATION.md).
+
 <div align="center">
 
 <img src="./repo-assets/logo.svg" width="96" alt="self-compact logo">
