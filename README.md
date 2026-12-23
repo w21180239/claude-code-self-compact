@@ -91,7 +91,13 @@ After that there is nothing to run.
 
 ## Configuration
 
-Set the options through the plugin settings, for example with `claude plugin configure self-compact`.
+Set the options through the plugin settings, or save them from a shell:
+
+```bash
+echo '{"quietGainK": "90"}' | claude plugin configure self-compact@claude-code-self-compact --values-stdin
+```
+
+Without `--values-stdin` the command only shows the options.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -139,7 +145,7 @@ How the others work, briefly. Native auto-compact summarizes when the window nea
 
 **Claude says it has no compaction tool.** Run `/reload-plugins`, check that `self-compact` is enabled in `/plugin` and that `claude --version` is 2.1.287 or later.
 
-**Did it compact?** A toast shows `A% → B%`, and the log has the rest:
+**Did it compact?** A toast shows `A% → B%`, and the log has the rest (needs `jq`):
 
 ```bash
 jq -c 'select(.result | test("^(judge|silent)"))' ~/.claude/self-compact/log.jsonl

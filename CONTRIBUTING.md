@@ -20,7 +20,7 @@ The maintainer reviews and merges. CI on pull requests from new contributors sta
 
 ## Scope
 
-- Claude Code only, main session only. Subagents, `-p`, SDK and cron sessions stay denied.
+- Claude Code only, main session only. Subagents, `-p`, SDK and cron sessions stay denied; Orca structured chats are the one exception.
 - No network calls, no external dependencies, no state outside `~/.claude/self-compact/`.
 - Mods cannot import `node:fs`; file access goes through the engine's `$.fs`.
 - Code, comments and identifiers are English. Clean-room rule: ideas from other compaction plugins are welcome, copied code is not.

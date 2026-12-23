@@ -1740,6 +1740,20 @@ test('silent: the next real prompt carries the transcript pointer and the langua
   expect((w.submits.at(-1)?.context ?? []).join('\n')).not.toContain('.jsonl')
 })
 
+test('recall: the transcript pointer follows CLAUDE_CONFIG_DIR on both paths', async ($, on) => {
+  const w = await session($, on, { CLAUDE_CONFIG_DIR: '/cfg/' })
+  await turn($, w, 200_000)
+  await w.clock.advance(3 * MIN)
+  await userPrompt($, 'back')
+  expect((w.submits.at(-1)?.context ?? []).join('\n')).toContain('transcript /cfg/projects/*/sess1.jsonl')
+  w.usage.tokens = 200_000
+  await turnStart($, 't2')
+  await call($, HANDOFF)
+  await turnComplete($, 't2')
+  await w.clock.advance(1_500)
+  expect(w.submits.at(-1)!.text).toContain('transcript /cfg/projects/*/sess1.jsonl')
+})
+
 test('silent: a prompt typed while it runs goes through with the note, and no continuation follows', async ($, on) => {
   const w = await session($, on)
   w.wait.compactMs = 40_000

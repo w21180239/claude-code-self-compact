@@ -143,8 +143,8 @@ const EN = {
   contStanding: "Standing orders (user's words):",
   contPending: 'Pending:',
   contClosing: 'Continue with the next step; reread the handoff for details.',
-  contRecall: (sid: string) =>
-    `The summary drops detail. When you need an exact error string, value, path or command from before compaction, grep the transcript ~/.claude/projects/*/${sid}.jsonl instead of guessing or redoing the work.`,
+  contRecall: (sid: string, claudeDir: string) =>
+    `The summary drops detail. When you need an exact error string, value, path or command from before compaction, grep the transcript ${claudeDir}/projects/*/${sid}.jsonl instead of guessing or redoing the work.`,
   description: `Compact your own context, then resume at \`next\`. The default is to compact: call this once the current edit or command is complete, before starting the next step. Open questions, running background jobs and unsent drafts are not reasons to wait: write them verbatim in pending. The only reason to continue is a half-applied change, or a task that ends within a few calls.
 
 The call queues: the plugin compacts after the turn ends, then prompts you to continue. A small context is denied. After "Queued", end the turn with one line and call no more tools.`,
@@ -247,8 +247,8 @@ const ZH: Strings = {
   contStanding: '常驻指令（用户原话）：',
   contPending: '待处理：',
   contClosing: '先按下一步继续；需要细节回读交接单。',
-  contRecall: sid =>
-    `摘要会丢细节。需要压缩前的报错原文、数值、路径或命令时，grep transcript ~/.claude/projects/*/${sid}.jsonl，不要猜，也不要重做。`,
+  contRecall: (sid, claudeDir) =>
+    `摘要会丢细节。需要压缩前的报错原文、数值、路径或命令时，grep transcript ${claudeDir}/projects/*/${sid}.jsonl，不要猜，也不要重做。`,
   description: `压缩你自己的上下文，压完按 next 接着做。默认就是压：当前这处编辑或这条命令一完成，就调用，再开始下一步。没答的问题、在跑的后台任务、没发的草稿都不是等待的理由：逐字写进 pending。只有改动做到一半，或任务再有几次调用就结束时，才继续。
 
 调用只排队：本轮结束后插件压缩，再发续接消息。上下文还小时会被拒绝。收到「已排队」后用一行话收尾本轮，不要再调用任何工具。`,
@@ -579,8 +579,11 @@ export type Continuation = {
   standing_orders: string[]
   pending: string[]
   sessionId?: string
+  claudeDir?: string
   language?: LangRules
 }
+
+const DEFAULT_CLAUDE_DIR = '~/.claude'
 
 export function continuationText(p: Continuation, lang: Lang = 'en'): string {
   const t = STRINGS[lang]
@@ -595,7 +598,7 @@ export function continuationText(p: Continuation, lang: Lang = 'en'): string {
     t.contClosing,
   ]
   // Models do not look back on their own; the pointer has to be explicit.
-  if (p.sessionId) lines.push(t.contRecall(p.sessionId))
+  if (p.sessionId) lines.push(t.contRecall(p.sessionId, p.claudeDir ?? DEFAULT_CLAUDE_DIR))
   return lines.join('\n\n')
 }
 
@@ -665,6 +668,8 @@ export const state = {
   interactive: false,
   orcaChat: false,
   cwd: undefined as string | undefined,
+  /** Where Claude Code keeps transcripts; CLAUDE_CONFIG_DIR moves it. */
+  claudeDir: DEFAULT_CLAUDE_DIR,
   profile: { byProject: {} } as Profile,
   /** Bumped by every reset, so work that outlives its conversation can tell. */
   epoch: 0,
@@ -1167,7 +1172,7 @@ async function dropPending($: Dollar, p: Pending, line: Omit<LogLine, 'node' | '
 function sendContinuation($: Dollar, p: Pending, beforePct: number, afterPct: number | undefined): void {
   const { node, standing_orders, pending, language } = p.h
   const next = p.nextValid ? p.h.next : undefined
-  const text = continuationText({ node, beforePct, afterPct, handoffPath: p.handoffPath, next, standing_orders, pending, sessionId: p.sessionId, language }, state.cfg.language)
+  const text = continuationText({ node, beforePct, afterPct, handoffPath: p.handoffPath, next, standing_orders, pending, sessionId: p.sessionId, claudeDir: state.claudeDir, language }, state.cfg.language)
   reinforceLanguage()
   // Not awaited: submit resolves only once the next turn starts.
   void Promise.resolve($.prompt.submit({ text })).catch(() => {})
@@ -1283,6 +1288,7 @@ export const register: Register = (on, options) => {
     state.orcaChat =
       !e.isInteractive && (await $.env.get('ORCA_STRUCTURED_SESSION')) === '1' && Boolean(await $.env.get('ORCA_AGENT_SESSION_ID'))
     state.cwd = e.cwd
+    state.claudeDir = (await $.env.get('CLAUDE_CONFIG_DIR'))?.replace(/[\\/]$/, '') || DEFAULT_CLAUDE_DIR
     state.profile = await loadProfile($)
     const stale = deprecatedKeys(raw)
     if (stale.length > 0) await logLine($, { result: 'deprecated', reason: stale.join(',') })
@@ -1357,7 +1363,7 @@ export const register: Register = (on, options) => {
     const lines = takeNotes()
     if (state.silentNote) {
       state.silentNote = false
-      lines.push(`${S().silentNote} ${S().contRecall(await $.session.id())}`)
+      lines.push(`${S().silentNote} ${S().contRecall(await $.session.id(), state.claudeDir)}`)
     }
     lines.push(...takeLangLine('langTurns'))
     return lines.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...lines] })
